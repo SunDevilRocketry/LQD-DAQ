@@ -104,13 +104,13 @@ class TestEngine:
         """Polled out-of-band like CJC: blocked/closed at rest, clear/open after opening."""
         time.sleep(0.6)   # at least one out-of-band poll
         snap = self.engine.snapshot
-        assert snap.channels["pos_lox_main"].value == 0
+        assert snap.channels["pos_lox_main"].value == 1
         assert snap.actuators["lox_main"].position == "closed"
 
         self.engine.write_actuator("lox_main", 1)
         time.sleep(1.2)   # burst done, then at least one more poll
         snap = self.engine.snapshot
-        assert snap.channels["pos_lox_main"].value == 1
+        assert snap.channels["pos_lox_main"].value == 0
         assert snap.actuators["lox_main"].position == "open"
         assert snap.actuators["lox_purge"].position is None
 
@@ -175,7 +175,7 @@ class TestEngine:
 
     def test_update_calibration_changes_snapshot(self):
         """Doubling pt0's slope should roughly double its reading."""
-        self.engine._device._psi["lox"] = 200.0   # held: no valve is open
+        self.engine._device._psi["fuel"] = 200.0  # pt0; held: no valve is open
         time.sleep(0.3)
         before = self.engine.snapshot.channels["pt0"].value
         assert before is not None
@@ -682,8 +682,8 @@ class TestDerivedChannels:
     def test_shipped_config_names_the_differential_channels(self):
         with open(REPO_CONFIG) as f:
             cfg = yaml.safe_load(f)["derived"]
-        assert cfg["lox"]["dp_channel"] == "dpt0"
-        assert cfg["fuel"]["dp_channel"] == "dpt1"
+        assert cfg["lox"]["dp_channel"] == "dpt1"
+        assert cfg["fuel"]["dp_channel"] == "dpt0"
 
 
 class TestFireRefusalReachesTheCaller:
@@ -1667,12 +1667,12 @@ class TestMainPosition:
         return engine._main_position(spec, ActuatorReading(state=state, moving=moving))
 
     @pytest.mark.parametrize("level, state, moving, expected", [
-        (0, 0, False, "closed"),
-        (0, 1, True,  "closed"),    # opening, flag still in the beam
-        (1, 1, True,  "opening"),
-        (1, 1, False, "open"),
-        (1, 0, True,  "closing"),
-        (1, 0, False, "open"),      # close finished short of the beam
+        (1, 0, False, "closed"),
+        (1, 1, True,  "closed"),    # opening, flag still in the beam
+        (0, 1, True,  "opening"),
+        (0, 1, False, "open"),
+        (0, 0, True,  "closing"),
+        (0, 0, False, "open"),      # close finished short of the beam
         (None, 1, False, None),     # no photogate reading
     ])
     def test_position(self, level, state, moving, expected):
@@ -1682,15 +1682,15 @@ class TestMainPosition:
         engine = make_engine()
         warnings = lambda: [e for e in engine.event_log if "photogate reads" in e]
 
-        engine._photogates = {"pos_lox_main": 1}     # commanded closed, beam clear
+        engine._photogates = {"pos_lox_main": 0}     # commanded closed, beam clear
         engine._check_positions()
         engine._check_positions()
         assert len(warnings()) == 1
         assert "lox_main commanded CLOSED but its photogate reads clear" in warnings()[0]
 
-        engine._photogates = {"pos_lox_main": 0}     # agrees again
+        engine._photogates = {"pos_lox_main": 1}     # agrees again
         engine._check_positions()
-        engine._photogates = {"pos_lox_main": 1}
+        engine._photogates = {"pos_lox_main": 0}
         engine._check_positions()
         assert len(warnings()) == 2
 

@@ -44,10 +44,10 @@ _CHAMBER_RATIO     = 0.6      # Pc / lower tank pressure, both mains open
 _CHAMBER_PURGE_PSI = 15.0
 _CHAMBER_TAU_S     = 0.3
 _ORIFICE_DP_PSI    = 0.5      # at _TANK_PRESS_PSI, main open
-# pt index -> role; dpt index -> side. Matches the dashboard's PT roles.
+# dpt index -> side; pt0 fuel, pt1 LOX, pt2 chamber, dpt0 fuel, dpt1 LOX, per the user.
 _TANK_SIDES = (
-    ("lox",  "lox_press",  "tank_depress", "lox_main"),
     ("fuel", "fuel_press", "fuel_vent",    "fuel_main"),
+    ("lox",  "lox_press",  "tank_depress", "lox_main"),
 )
 
 # Spare PTs (pt3 on): base + sine drift + noise, offset so traces don't overlap.
@@ -220,14 +220,14 @@ class MockLabJack:
         return _CJC_BASE_C + drift + noise
 
     def read_photogates(self) -> dict[str, int]:
-        """Photogate levels by channel id: 0 (blocked) while its main is closed and idle."""
+        """Photogate levels by channel id: 1 (blocked) while its main is closed and idle."""
         now = time.perf_counter()
         active = {spec.id for spec in self._photogates}
         with self._lock:
             return {
                 spec.position_feedback: int(
-                    self._actuators[spec.id] == 1
-                    or self._move_deadline.get(spec.id, 0.0) > now
+                    self._actuators[spec.id] == 0
+                    and self._move_deadline.get(spec.id, 0.0) <= now
                 )
                 for spec in self._steppers if spec.position_feedback in active
             }
@@ -352,7 +352,7 @@ class MockLabJack:
         """Generate one raw voltage sample for a channel, by its manifest type."""
         if spec.type == PT_DIRECT:
             i = self._pt_index.get(spec.id, 0)
-            role = ("lox", "fuel", "chamber")[i] if i < 3 else None
+            role = ("fuel", "lox", "chamber")[i] if i < 3 else None
             if role:
                 return self._psi[role] / _PT_PSI_PER_V + self._noise() * _PT_NOISE_V
             return self._sine_sample(

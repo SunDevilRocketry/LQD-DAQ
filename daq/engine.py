@@ -263,7 +263,7 @@ class Engine:
         self._cjc_failing: bool = False
         self._photogates_failing: bool = False
 
-        # 0 = blocked (main closed), 1 = clear.
+        # 1 = blocked (main closed), 0 = clear.
         self._photogates: dict[str, int] = {}
         # Warn once per disagreement, not on every poll.
         self._position_warned: set[str] = set()
@@ -1343,14 +1343,15 @@ class Engine:
         for spec in self._actuators:
             level = self._photogates.get(spec.position_feedback)
             reading = states.get(spec.id)
-            if level is None or reading is None or reading.moving or level == reading.state:
+            # Agreement: blocked (1) with closed (0), clear (0) with open (1).
+            if level is None or reading is None or reading.moving or level != reading.state:
                 self._position_warned.discard(spec.id)
             elif spec.id not in self._position_warned:
                 self._position_warned.add(spec.id)
                 self._log(
                     f"WARNING: {spec.id} commanded "
                     f"{'OPEN' if reading.state else 'CLOSED'} but its photogate "
-                    f"reads {'clear' if level else 'blocked'}",
+                    f"reads {'blocked' if level else 'clear'}",
                     source="position", actuator=spec.id,
                 )
 
@@ -1359,7 +1360,7 @@ class Engine:
         level = self._photogates.get(spec.position_feedback)
         if level is None:
             return None
-        if level == 0:
+        if level == 1:
             return "closed"
         if reading.moving:
             return "opening" if reading.state == 1 else "closing"

@@ -101,15 +101,15 @@ class TestMockLabJack:
         assert avg > 0.5, f"lc0 didn't ramp up during fire: avg={avg}"
 
     def test_press_fills_and_vent_empties_the_tank(self):
-        assert abs(self._psi("pt0")) < 5
+        assert abs(self._psi("pt1")) < 5
         self.device.write_actuator("lox_press", 1)
         self._run_plant(10)
-        assert self._psi("pt0") == pytest.approx(250, abs=10)
-        assert abs(self._psi("pt1")) < 5                     # fuel side untouched
+        assert self._psi("pt1") == pytest.approx(250, abs=10)
+        assert abs(self._psi("pt0")) < 5                     # fuel side untouched
         self.device.write_actuator("lox_press", 0)
         self.device.write_actuator("tank_depress", 1)
         self._run_plant(10)
-        assert abs(self._psi("pt0")) < 5
+        assert abs(self._psi("pt1")) < 5
 
     def test_purge_alone_gives_no_thrust(self):
         self.device.write_actuator("lox_purge", 1)
@@ -262,17 +262,17 @@ class TestMockStepper:
 
     def test_photogate_blocked_only_while_closed_and_idle(self):
         level = lambda: self.device.read_photogates()["pos_lox_main"]
-        assert level() == 0
+        assert level() == 1
 
         self.device.write_actuator("lox_main", 1)
-        assert level() == 1
+        assert level() == 0
         time.sleep(0.3)                      # 0.2 s burst finished
-        assert level() == 1
+        assert level() == 0
 
         self.device.write_actuator("lox_main", 0)
-        assert level() == 1                  # closing
+        assert level() == 0                  # closing
         time.sleep(0.3)
-        assert level() == 0
+        assert level() == 1
 
 
 class TestDifferentialPtSimulation:
@@ -309,9 +309,9 @@ class TestDifferentialPtSimulation:
             for _ in range(1000):
                 device._step_plant(0.01)
             batch = device.stream_read()
-            assert min(batch["dpt0"]) * _DPT_PSI_PER_V > 0.3   # flowing
+            assert min(batch["dpt1"]) * _DPT_PSI_PER_V > 0.3   # flowing
         finally:
             device.stop_stream()
             device.close()
 
-        assert max(batch["dpt0"]) < min(batch["pt0"])
+        assert max(batch["dpt1"]) < min(batch["pt1"])

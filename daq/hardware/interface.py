@@ -329,7 +329,7 @@ class LabJackT7:
         return kelvin - _KELVIN_OFFSET + _CJC_SCREW_TERMINAL_C
 
     def read_photogates(self) -> dict[str, int]:
-        """Photogate levels by channel id: 0 = blocked, 1 = clear."""
+        """Photogate levels by channel id: 1 = blocked, 0 = clear."""
         if not self._photogates:
             return {}
         state = int(ljm.eReadName(self._handle, "DIO_STATE"))

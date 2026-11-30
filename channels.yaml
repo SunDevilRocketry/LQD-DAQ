@@ -10,21 +10,25 @@ channels:
     unit: Pa
     ain: AIN0
     cal_ref: pt0
+    notes: "fuel tank"
   - id: pt1
     type: pt_direct
     unit: Pa
     ain: AIN4
     cal_ref: pt1
+    notes: "LOX tank"
   - id: pt2
     type: pt_direct
     unit: Pa
     ain: AIN6
     cal_ref: pt2
+    notes: "chamber"
   - id: pt3
     type: pt_direct
     unit: Pa
     ain: AIN8
     cal_ref: pt3
+    notes: "left floating as a noise reference"
   - id: pt4
     type: pt_direct
     unit: Pa
@@ -60,13 +64,13 @@ channels:
     unit: Pa
     ain: AIN10
     cal_ref: dpt0
-    notes: "LOX injector orifice dP; 0-0.4 MPa over 0-10 V per seller listing, UNVERIFIED"
+    notes: "fuel injector orifice dP; 0-0.4 MPa over 0-10 V per seller listing, UNVERIFIED"
   - id: dpt1
     type: pt_differential
     unit: Pa
     ain: AIN12
     cal_ref: dpt1
-    notes: "fuel injector orifice dP; 0-0.4 MPa over 0-10 V per seller listing, UNVERIFIED"
+    notes: "LOX injector orifice dP; 0-0.4 MPa over 0-10 V per seller listing, UNVERIFIED"
 
   # -- Thermocouple (Type T): Feeds LOX density (estimate). --
   - id: tc0
@@ -90,6 +94,7 @@ channels:
     ain: AIN5
     cal_ref: lc1
     active: true
+    notes: "top cell"
 
   # -- Igniter sense node: raw volts, labelled by config.yaml `labels`. --
   - id: ign_sense
@@ -98,7 +103,7 @@ channels:
     ain: AIN13
     cal_ref: null
 
-  # -- Photogates (L0004): 0 = blocked (main closed), 1 = clear. --
+  # -- Photogates (L0004): 1 = blocked (main closed), 0 = clear. --
   - id: pos_lox_main
     type: photogate
     unit: state

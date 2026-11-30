@@ -25,13 +25,13 @@ t7:
 # the injector's element count.
 derived:
   lox:
-    dp_channel:            dpt0
+    dp_channel:            dpt1
     inlet_temp_channel:    tc0      # for LOX density
     orifice_diameter_in:   0.199
     orifice_count:         1
     discharge_coefficient: 0.6
   fuel:
-    dp_channel:            dpt1
+    dp_channel:            dpt0
     orifice_diameter_in:   0.280
     orifice_count:         1
     discharge_coefficient: 0.67
@@ -43,7 +43,7 @@ derived:
   # below saturation at the inlet TC. tc0 isn't rated below 0 C and sits at
   # the inlet, not in the tank.
   lox_boiling:
-    tank_channel:          pt0
+    tank_channel:          pt1
     temp_channel:          tc0
     atmospheric_psi:       14.7     # UNVERIFIED: sea level; set the site's value
 
