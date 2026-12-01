@@ -261,7 +261,7 @@ class TestMockStepper:
         assert self.device.actuator_states()["lox_purge"].moving is False
 
     def test_photogate_blocked_only_while_closed_and_idle(self):
-        level = lambda: self.device.read_photogates()["pos_lox_main"]
+        level = lambda: self.device.read_dio_inputs()["pos_lox_main"]
         assert level() == 1
 
         self.device.write_actuator("lox_main", 1)
@@ -272,6 +272,12 @@ class TestMockStepper:
         self.device.write_actuator("lox_main", 0)
         assert level() == 0                  # closing
         time.sleep(0.3)
+        assert level() == 1
+
+    def test_vent_sense_follows_the_vent(self):
+        level = lambda: self.device.read_dio_inputs()["fuel_vent_sense"]
+        assert level() == 0
+        self.device.write_actuator("fuel_vent", 1)
         assert level() == 1
 
 

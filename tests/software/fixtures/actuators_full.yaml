@@ -24,6 +24,9 @@ actuators:
     type: binary_dio
     normal: open
     dio: EIO7
+    position_feedback:
+      enabled: true
+      source: fuel_vent_sense
   - id: tank_depress
     type: binary_dio
     normal: open

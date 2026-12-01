@@ -5,7 +5,8 @@ Simulated LabJack T7 for hardware-free runs and tests. Same public
 interface as hardware/interface.py; keep the two in sync.
 
 Signals: sine drift plus noise; load cells ramp once both mains are open;
-a photogate is blocked while its main is closed and idle.
+a photogate is blocked while its main is closed and idle; an rb12_input
+reads 1 while its valve is energised.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from daq.manifest import (
     PT_DIFFERENTIAL,
     TC_DIFFERENTIAL,
     LC_DIRECT,
-    PHOTOGATE,
+    DIO_INPUT_TYPES,
     VOLTAGE,
 )
 
@@ -105,9 +106,9 @@ class MockLabJack:
         self._stream_channels = [
             spec for spec in channels if spec.active and spec.is_streamed
         ]
-        self._photogates = [
+        self._dio_inputs = [
             spec for spec in channels
-            if spec.active and spec.type == PHOTOGATE
+            if spec.active and spec.type in DIO_INPUT_TYPES
         ]
         # Per-PT voltage offset, assigned by manifest order.
         self._pt_index = {
@@ -125,9 +126,6 @@ class MockLabJack:
             spec.id: spec for spec in actuators
         }
         self._actuators: dict[str, int] = {spec.id: 0 for spec in actuators}
-        self._steppers = [
-            spec for spec in actuators if spec.type == PULSE_STEPPER
-        ]
 
         # Per stepper: the move is in flight until perf_counter() passes this.
         self._move_deadline: dict[str, float] = {}
@@ -219,17 +217,21 @@ class MockLabJack:
         noise = self._noise() * 0.02
         return _CJC_BASE_C + drift + noise
 
-    def read_photogates(self) -> dict[str, int]:
-        """Photogate levels by channel id: 1 (blocked) while its main is closed and idle."""
+    def read_dio_inputs(self) -> dict[str, int]:
+        """
+        DIO input levels by channel id: a photogate 1 (blocked) while its main is
+        closed and idle; an rb12_input 1 while its valve is energised.
+        """
         now = time.perf_counter()
-        active = {spec.id for spec in self._photogates}
+        active = {spec.id for spec in self._dio_inputs}
         with self._lock:
             return {
                 spec.position_feedback: int(
                     self._actuators[spec.id] == 0
                     and self._move_deadline.get(spec.id, 0.0) <= now
-                )
-                for spec in self._steppers if spec.position_feedback in active
+                ) if spec.type == PULSE_STEPPER else self._actuators[spec.id]
+                for spec in self._actuator_specs.values()
+                if spec.position_feedback in active
             }
 
     # --------------------------------------------------------

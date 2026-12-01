@@ -20,6 +20,7 @@ from daq.manifest import (
     TC_DIFFERENTIAL,
     LC_DIRECT,
     PHOTOGATE,
+    RB12_INPUT,
     VOLTAGE,
 )
 
@@ -34,6 +35,7 @@ _SENSOR_TYPES = {
     TC_DIFFERENTIAL:   "temperature",
     LC_DIRECT:         "force",
     PHOTOGATE:         "position",
+    RB12_INPUT:        "state",
     VOLTAGE:           "voltage",
 }
 
@@ -95,7 +97,7 @@ def system_state_message(engine) -> dict[str, Any]:
             # "open" means energised.
             "status": "open" if reading.state == 1 else "closed",
             "moving": reading.moving,
-            # Mains only: photogate-based closed/opening/open/closing, else null.
+            # Mains: photogate closed/opening/open/closing; sensed valves: powered/off; else null.
             "position": reading.position,
         }
         for aid, reading in (snap.actuators or {}).items()

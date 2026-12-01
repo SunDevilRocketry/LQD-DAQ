@@ -27,7 +27,8 @@ from daq.manifest import (
     PT_DIFFERENTIAL,
     TC_DIFFERENTIAL,
     LC_DIRECT,
-    PHOTOGATE,
+    DIO_INPUT_TYPES,
+    RB12_INPUT,
     VOLTAGE,
     check_ain,
 )
@@ -109,8 +110,8 @@ class LabJackT7:
         self._stream_channels = [
             spec for spec in self._channels if spec.is_streamed
         ]
-        self._photogates = [
-            spec for spec in self._channels if spec.type == PHOTOGATE
+        self._dio_inputs = [
+            spec for spec in self._channels if spec.type in DIO_INPUT_TYPES
         ]
 
         for spec in self._channels:
@@ -328,12 +329,19 @@ class LabJackT7:
         kelvin = self._cjc_volts * _CJC_K_PER_VOLT + _CJC_K_OFFSET
         return kelvin - _KELVIN_OFFSET + _CJC_SCREW_TERMINAL_C
 
-    def read_photogates(self) -> dict[str, int]:
-        """Photogate levels by channel id: 1 = blocked, 0 = clear."""
-        if not self._photogates:
+    def read_dio_inputs(self) -> dict[str, int]:
+        """
+        DIO input levels by channel id. Photogate: 1 = blocked, 0 = clear.
+        rb12_input: 1 = signal present (the RB12 reads its input modules active-low).
+        """
+        if not self._dio_inputs:
             return {}
         state = int(ljm.eReadName(self._handle, "DIO_STATE"))
-        return {spec.id: (state >> _dio_number(spec.dio)) & 1 for spec in self._photogates}
+        levels = {}
+        for spec in self._dio_inputs:
+            bit = (state >> _dio_number(spec.dio)) & 1
+            levels[spec.id] = 1 - bit if spec.type == RB12_INPUT else bit
+        return levels
 
     # --------------------------------------------------------
     # Actuator control

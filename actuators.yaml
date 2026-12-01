@@ -30,6 +30,10 @@ actuators:
     normal: null
     dio: EIO7          # RB12 slot R7, ASCO 8320G184
     relay: "70G-OAC5"
+    position_feedback:
+      enabled: true
+      source: fuel_vent_sense
+      note: "coil power via the R10 input module; display and log warnings only"
   - id: tank_depress
     type: binary_dio
     normal: null

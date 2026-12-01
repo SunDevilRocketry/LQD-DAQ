@@ -12,7 +12,7 @@ import yaml
 from daq.hardware import interface
 from daq.hardware.interface import LabJackT7, _dio_number
 from daq.manifest import (
-    ActuatorSpec, ChannelSpec, BINARY_DIO, PHOTOGATE, PT_DIRECT, PULSE_STEPPER,
+    ActuatorSpec, ChannelSpec, BINARY_DIO, PHOTOGATE, PT_DIRECT, RB12_INPUT, PULSE_STEPPER,
     TC_DIFFERENTIAL,
     load_actuators, load_channels,
 )
@@ -141,8 +141,19 @@ class TestDioEfRegisterNames:
         ], [])
         device._handle = 1
 
-        assert device.read_photogates() == {"lox": 1, "fuel": 0}
+        assert device.read_dio_inputs() == {"lox": 1, "fuel": 0}
         assert reads == ["DIO_STATE"] and writes == []
+
+    @pytest.mark.parametrize("cio2_bit, sensed", [(0, 1), (1, 0)])
+    def test_rb12_input_is_inverted(self, monkeypatch, writes, cio2_bit, sensed):
+        """RB12 input modules pull their line low when active."""
+        monkeypatch.setattr(interface.ljm, "eReadName",
+                            lambda handle, name: cio2_bit << 18)   # CIO2 = DIO18
+        device = LabJackT7([
+            ChannelSpec(id="vent", type=RB12_INPUT, unit="state", dio="CIO2"),
+        ], [])
+        device._handle = 1
+        assert device.read_dio_inputs() == {"vent": sensed}
 
 
 class TestColdJunction:

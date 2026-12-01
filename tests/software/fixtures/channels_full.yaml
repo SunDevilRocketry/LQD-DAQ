@@ -73,6 +73,12 @@ channels:
     dio: FIO7
     cal_ref: null
     active: true
+  - id: fuel_vent_sense
+    type: rb12_input
+    unit: state
+    dio: CIO2
+    cal_ref: null
+    active: true
 
   # Left inactive on purpose for testing.
   - id: pt7

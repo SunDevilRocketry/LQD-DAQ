@@ -116,3 +116,12 @@ channels:
     dio: FIO7
     cal_ref: null
     active: true
+
+  # -- RB12 input module: 1 = signal present (driver undoes the RB12's active-low). --
+  - id: fuel_vent_sense
+    type: rb12_input
+    unit: state
+    dio: CIO2
+    cal_ref: null
+    active: true
+    notes: "70G-IAC5 in RB12 slot R10, across the fuel vent coil; stayed inactive with the vent energised on the bench, UNVERIFIED"

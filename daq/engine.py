@@ -32,7 +32,8 @@ from daq.manifest import (
     PRESSURE_TYPES,
     TC_DIFFERENTIAL,
     LC_DIRECT,
-    PHOTOGATE,
+    DIO_INPUT_TYPES,
+    RB12_INPUT,
     PULSE_STEPPER,
     BINARY_DIO,
     VOLTAGE,
@@ -66,7 +67,7 @@ _DEFAULT_CAL_BY_TYPE: dict[str, dict[str, float]] = {
     LC_DIRECT: {"slope": 440.92, "intercept": 0.0},
 }
 
-# CJC + photogate poll. Also the watchdog keep-alive (stream data doesn't
+# CJC + DIO input poll. Also the watchdog keep-alive (stream data doesn't
 # reset it): stop it and the T7 safes every output after 5 s.
 _CJC_INTERVAL_S = 0.5
 
@@ -261,11 +262,13 @@ class Engine:
         self._cjc_celsius: Optional[float] = None
         self._last_cjc_read: float = 0.0
         self._cjc_failing: bool = False
-        self._photogates_failing: bool = False
+        self._dio_inputs_failing: bool = False
 
-        # 1 = blocked (main closed), 0 = clear.
-        self._photogates: dict[str, int] = {}
-        # Warn once per disagreement, not on every poll.
+        # Photogate 1 = blocked (main closed), 0 = clear; rb12_input 1 = powered.
+        self._dio_inputs: dict[str, int] = {}
+        self._sense_ids = {spec.id for spec in self._channels if spec.type == RB12_INPUT}
+        # Warn on the second disagreeing poll (relay/poll lag), then once per episode.
+        self._position_pending: set[str] = set()
         self._position_warned: set[str] = set()
 
         self._last_batch_perf_time: float = 0.0
@@ -1311,7 +1314,7 @@ class Engine:
 
     def _poll_out_of_band(self) -> None:
         """
-        Read CJC and photogates (the watchdog keep-alive). A failure clears the
+        Read CJC and DIO inputs (the watchdog keep-alive). A failure clears the
         value and logs once per outage.
         """
         try:
@@ -1326,40 +1329,55 @@ class Engine:
             self._cjc_failing = True
 
         try:
-            self._photogates = dict(self._device.read_photogates())
-            if self._photogates_failing:
-                self._log("Photogate read recovered")
-            self._photogates_failing = False
+            self._dio_inputs = dict(self._device.read_dio_inputs())
+            if self._dio_inputs_failing:
+                self._log("DIO input read recovered")
+            self._dio_inputs_failing = False
         except Exception as exc:
-            self._photogates = {}
-            if not self._photogates_failing:
-                self._log(f"Photogate read FAILED: {exc}")
-            self._photogates_failing = True
+            self._dio_inputs = {}
+            if not self._dio_inputs_failing:
+                self._log(f"DIO input read FAILED: {exc}")
+            self._dio_inputs_failing = True
         self._check_positions()
 
     def _check_positions(self) -> None:
-        """Warn once when an idle main's photogate disagrees with its command."""
+        """Warn once when an idle actuator's feedback disagrees with its command."""
         states = self._device.actuator_states()
         for spec in self._actuators:
-            level = self._photogates.get(spec.position_feedback)
+            level = self._dio_inputs.get(spec.position_feedback)
             reading = states.get(spec.id)
-            # Agreement: blocked (1) with closed (0), clear (0) with open (1).
-            if level is None or reading is None or reading.moving or level != reading.state:
+            sense = spec.position_feedback in self._sense_ids
+            if level is None or reading is None or reading.moving:
+                agrees = True
+            else:
+                # Sense: powered (1) with energised (1). Photogate: blocked (1) with closed (0).
+                agrees = level == reading.state if sense else level != reading.state
+            if agrees:
+                self._position_pending.discard(spec.id)
                 self._position_warned.discard(spec.id)
+            elif spec.id not in self._position_pending:
+                self._position_pending.add(spec.id)
             elif spec.id not in self._position_warned:
                 self._position_warned.add(spec.id)
-                self._log(
-                    f"WARNING: {spec.id} commanded "
-                    f"{'OPEN' if reading.state else 'CLOSED'} but its photogate "
-                    f"reads {'blocked' if level else 'clear'}",
-                    source="position", actuator=spec.id,
-                )
+                if sense:
+                    message = (f"commanded {'ON' if reading.state else 'OFF'} but its "
+                               f"sense reads {'powered' if level else 'off'}")
+                else:
+                    message = (f"commanded {'OPEN' if reading.state else 'CLOSED'} but its "
+                               f"photogate reads {'blocked' if level else 'clear'}")
+                self._log(f"WARNING: {spec.id} {message}",
+                          source="position", actuator=spec.id)
 
-    def _main_position(self, spec: ActuatorSpec, reading: ActuatorReading) -> Optional[str]:
-        """Blocked = closed; clear = opening/closing while a burst runs, else open."""
-        level = self._photogates.get(spec.position_feedback)
+    def _feedback_position(self, spec: ActuatorSpec, reading: ActuatorReading) -> Optional[str]:
+        """
+        rb12_input: powered/off. Photogate: blocked = closed; clear =
+        opening/closing while a burst runs, else open.
+        """
+        level = self._dio_inputs.get(spec.position_feedback)
         if level is None:
             return None
+        if spec.position_feedback in self._sense_ids:
+            return "powered" if level else "off"
         if level == 1:
             return "closed"
         if reading.moving:
@@ -1449,8 +1467,8 @@ class Engine:
                 latest[spec.id] = eng_rows[spec.id][-1]
 
         for spec in self._channels:
-            if spec.active and spec.type == PHOTOGATE:
-                latest[spec.id] = self._photogates.get(spec.id)
+            if spec.active and spec.type in DIO_INPUT_TYPES:
+                latest[spec.id] = self._dio_inputs.get(spec.id)
 
         channels = {
             spec.id: ChannelReading(
@@ -1491,7 +1509,7 @@ class Engine:
         object.__setattr__(new_snap, "derived",         derived)
         states = self._device.actuator_states()
         actuators = {
-            spec.id: replace(states[spec.id], position=self._main_position(spec, states[spec.id]))
+            spec.id: replace(states[spec.id], position=self._feedback_position(spec, states[spec.id]))
             for spec in self._actuators if spec.id in states
         }
         object.__setattr__(new_snap, "actuators",       actuators)

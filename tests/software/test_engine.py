@@ -114,6 +114,18 @@ class TestEngine:
         assert snap.actuators["lox_main"].position == "open"
         assert snap.actuators["lox_purge"].position is None
 
+    def test_vent_sense_follows_the_vent(self):
+        time.sleep(0.6)
+        snap = self.engine.snapshot
+        assert snap.channels["fuel_vent_sense"].value == 0
+        assert snap.actuators["fuel_vent"].position == "off"
+
+        self.engine.write_actuator("fuel_vent", 1)
+        time.sleep(0.6)
+        snap = self.engine.snapshot
+        assert snap.channels["fuel_vent_sense"].value == 1
+        assert snap.actuators["fuel_vent"].position == "powered"
+
     def test_snapshot_using_mock_true(self):
         assert self.engine.snapshot.using_mock is True
 
@@ -1645,15 +1657,15 @@ class TestColdJunctionPoll:
 
     def test_failed_photogate_read_is_logged_and_clears_levels(self):
         engine = make_engine()
-        engine._photogates = {"pos_lox_main": 1}
+        engine._dio_inputs = {"pos_lox_main": 1}
 
         def boom():
             raise RuntimeError("LJM timeout")
-        engine._device.read_photogates = boom
+        engine._device.read_dio_inputs = boom
         engine._poll_out_of_band()
 
-        assert engine._photogates == {}
-        assert any("Photogate read FAILED" in e for e in engine.event_log)
+        assert engine._dio_inputs == {}
+        assert any("DIO input read FAILED" in e for e in engine.event_log)
 
 
 class TestMainPosition:
@@ -1662,9 +1674,9 @@ class TestMainPosition:
     @staticmethod
     def _position(level, state, moving):
         engine = make_engine()
-        engine._photogates = {"pos_lox_main": level}
+        engine._dio_inputs = {"pos_lox_main": level}
         spec = next(s for s in engine._actuators if s.id == "lox_main")
-        return engine._main_position(spec, ActuatorReading(state=state, moving=moving))
+        return engine._feedback_position(spec, ActuatorReading(state=state, moving=moving))
 
     @pytest.mark.parametrize("level, state, moving, expected", [
         (1, 0, False, "closed"),
@@ -1682,17 +1694,36 @@ class TestMainPosition:
         engine = make_engine()
         warnings = lambda: [e for e in engine.event_log if "photogate reads" in e]
 
-        engine._photogates = {"pos_lox_main": 0}     # commanded closed, beam clear
+        engine._dio_inputs = {"pos_lox_main": 0}     # commanded closed, beam clear
         engine._check_positions()
         engine._check_positions()
         assert len(warnings()) == 1
         assert "lox_main commanded CLOSED but its photogate reads clear" in warnings()[0]
 
-        engine._photogates = {"pos_lox_main": 1}     # agrees again
+        engine._dio_inputs = {"pos_lox_main": 1}     # agrees again
         engine._check_positions()
-        engine._photogates = {"pos_lox_main": 0}
+        engine._dio_inputs = {"pos_lox_main": 0}
+        engine._check_positions()
+        assert len(warnings()) == 1                  # one poll could be lag
         engine._check_positions()
         assert len(warnings()) == 2
+
+    def test_vent_sense_reports_power_and_warns_when_unpowered(self):
+        engine = make_engine()
+        spec = next(s for s in engine._actuators if s.id == "fuel_vent")
+        warnings = lambda: [e for e in engine.event_log if "sense reads" in e]
+
+        engine._dio_inputs = {"fuel_vent_sense": 1}
+        assert engine._feedback_position(spec, ActuatorReading(state=1)) == "powered"
+        engine._check_positions()                    # commanded off, sense powered
+        engine._check_positions()
+        assert warnings() and "fuel_vent commanded OFF but its sense reads powered" in warnings()[0]
+
+        engine._dio_inputs = {"fuel_vent_sense": 0}
+        assert engine._feedback_position(spec, ActuatorReading(state=0)) == "off"
+        engine._check_positions()
+        engine._check_positions()
+        assert len(warnings()) == 1                  # off and off agree
 
 
 class TestShutdown:
