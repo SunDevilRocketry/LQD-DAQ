@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Sun Devil Rocketry
 """
 daq/engine.py
 
@@ -798,7 +800,8 @@ class Engine:
         active, reset the fire timer to T=0.
 
         Raises:
-            RuntimeError: a non-fire sequence is running.
+            RuntimeError: a non-fire sequence is running, or fire's actions
+                      are complete and only post-record remains.
         """
         with self._lock:
             if not self._sequence_active:
@@ -809,6 +812,7 @@ class Engine:
             elif self._sequence_name != "fire":
                 raise RuntimeError("No fire sequence is active")
             else:
+                self._refuse_if_actions_done()
                 reset_timer = False
         if reset_timer:
             return self.sequence_status()

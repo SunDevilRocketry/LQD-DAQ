@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Sun Devil Rocketry
 """
 daq/api.py
 
@@ -51,6 +53,7 @@ from daq.broadcast import (
     manifest_message,
     system_state_message,
 )
+from daq import __version__
 
 # Seconds of /stream silence before a keep-alive comment.
 _KEEPALIVE_INTERVAL_S = 5.0
@@ -110,7 +113,7 @@ def _publish_state(engine) -> None:
 app = FastAPI(
     title="Liquids DAQ API",
     description="Ground controller data acquisition and sequencing service",
-    version="1.0.0",
+    version=str(__version__),
 )
 
 # Open CORS: test-stand LAN only.
