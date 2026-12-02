@@ -28,7 +28,8 @@ channels:
     unit: Pa
     ain: AIN8
     cal_ref: pt3
-    notes: "left floating as a noise reference"
+    active: false
+    notes: "nothing connected"
   - id: pt4
     type: pt_direct
     unit: Pa
@@ -79,7 +80,7 @@ channels:
     ain_pos: AIN2
     ain_neg: AIN3
     cal_ref: tc0
-    active: true
+    active: false   # no thermocouple on the cart; LOX density, mass flow and boiling advisory read null
 
   # -- Load cells: Pushton S1 2000 kg via a 0-10 V weight transmitter. --
   - id: lc0

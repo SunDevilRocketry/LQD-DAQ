@@ -230,7 +230,7 @@ class TestChannelConfig:
 
         assert regs["AIN0_RANGE"] == 10.0 and regs["AIN0_NEGATIVE_CH"] == 199
         assert regs["AIN1_RANGE"] == 10.0          # load cell, 0-10 V
-        assert regs["AIN2_RANGE"] == 0.1 and regs["AIN2_NEGATIVE_CH"] == 3
+        assert "AIN2_RANGE" not in regs                 # tc0 inactive: no thermocouple on the cart
         assert regs["AIN13_RANGE"] == 10.0 and regs["AIN13_NEGATIVE_CH"] == 199
         assert not any(name.endswith("_RESOLUTION_INDEX") for name, _ in writes)
 
@@ -369,7 +369,7 @@ class TestStreamStart:
         assert addrs == [2 * int(pin[3:]) for pin in pins + ["AIN14"]]
         assert n == len(pins) + 1 and hz == 500 and scans == 25
         assert device.sensor_tags == [c.id for c in streamed]
-        assert "tc0" in device.sensor_tags and "pos_lox_main" not in device.sensor_tags
+        assert "tc0" not in device.sensor_tags and "pos_lox_main" not in device.sensor_tags
         assert device.is_streaming
 
     def test_stream_settings_are_written_before_the_start(self, fake_ljm):
