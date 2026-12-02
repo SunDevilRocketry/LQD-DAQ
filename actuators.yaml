@@ -58,9 +58,9 @@ actuators:
     normal: null
     step_dio: FIO3
     dir_dio: FIO2
-    steps_open: null
-    steps_close: null
-    pulse_freq_hz: null
+    steps_open: 230
+    steps_close: 230
+    pulse_freq_hz: 500
     notes: "no accel ramp; start with a conservative pulse rate"
     position_feedback:
       enabled: true
@@ -72,9 +72,9 @@ actuators:
     normal: null
     step_dio: FIO0
     dir_dio: FIO1
-    steps_open: null
-    steps_close: null
-    pulse_freq_hz: null
+    steps_open: 265
+    steps_close: 265
+    pulse_freq_hz: 500
     position_feedback:
       enabled: true
       source: pos_fuel_main

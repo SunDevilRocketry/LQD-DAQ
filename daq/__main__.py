@@ -187,6 +187,8 @@ def main() -> None:
                 host=server["host"],
                 port=server["port"],
                 log_level=server["log_level"],
+                # Open dashboard SSE streams never close on their own; without this Ctrl+C hangs.
+                timeout_graceful_shutdown=2,
             )
     except KeyboardInterrupt:
         print("\n[MAIN] Interrupted - exiting…")

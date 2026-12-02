@@ -7,6 +7,7 @@ Shared helpers for the mock-hardware test suite.
 from __future__ import annotations
 
 import os
+import re
 import time
 
 from daq.engine import Engine
@@ -17,14 +18,24 @@ _HERE     = os.path.dirname(os.path.abspath(__file__))
 _REPO     = os.path.abspath(os.path.join(_HERE, "..", ".."))
 _FIXTURES = os.path.join(_HERE, "fixtures")
 
-# Fully wired fixtures, because the repo's manifests leave the step counts null.
-FULL_CHANNELS     = os.path.join(_FIXTURES, "channels_full.yaml")
+# Fully wired fixtures, independent of what the repo's manifests ship.
+FULL_CHANNELS    = os.path.join(_FIXTURES, "channels_full.yaml")
 FULL_ACTUATORS    = os.path.join(_FIXTURES, "actuators_full.yaml")
 UNWIRED_ACTUATORS = os.path.join(_FIXTURES, "actuators_unwired.yaml")
 
 REPO_CHANNELS  = os.path.join(_REPO, "channels.yaml")
 REPO_ACTUATORS = os.path.join(_REPO, "actuators.yaml")
 REPO_CONFIG    = os.path.join(_REPO, "config.yaml")
+
+
+def unstepped_repo_actuators(tmp_path) -> str:
+    """The shipped actuators.yaml with the mains' step counts cleared, so the mains read unwired."""
+    with open(REPO_ACTUATORS) as f:
+        text = f.read()
+    text = re.sub(r"(steps_open|steps_close|pulse_freq_hz): \S+", r"\1: null", text)
+    path = tmp_path / "unstepped_actuators.yaml"
+    path.write_text(text)
+    return str(path)
 
 
 def full_channels():

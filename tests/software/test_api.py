@@ -13,7 +13,7 @@ import daq.api as api_module
 from daq.api import app
 from daq.logger import Logger
 
-from tests.software._helpers import REPO_ACTUATORS, make_engine, wait_for_first_batch
+from tests.software._helpers import make_engine, unstepped_repo_actuators, wait_for_first_batch
 
 
 def _wait_until_idle(api_client, timeout=30.0):
@@ -72,10 +72,10 @@ class TestAPI:
         assert "stream_hz" in data
         assert "backlog" in data
 
-    def test_status_reports_unwired_actuators(self):
-        """The shipped manifest: both mains have no step counts yet."""
+    def test_status_reports_unwired_actuators(self, tmp_path):
+        """Mains with no step counts are reported as unwired."""
         prev_engine, prev_logger = api_module._engine, api_module._logger
-        api_module.set_engine(make_engine(actuators_path=REPO_ACTUATORS))
+        api_module.set_engine(make_engine(actuators_path=unstepped_repo_actuators(tmp_path)))
         try:
             data = TestClient(app).get("/status").json()
         finally:

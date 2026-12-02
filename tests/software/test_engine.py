@@ -36,6 +36,7 @@ from tests.software._helpers import (
     UNWIRED_ACTUATORS,
     full_channels,
     make_engine,
+    unstepped_repo_actuators,
     wait_for_first_batch,
 )
 
@@ -1258,7 +1259,7 @@ class TestAbortAndDeenergize:
     def test_fallback_abort_reports_unwired_mains(self, tmp_path):
         needs_mains = {"post_record_seconds": 0, "steps": [[0.0, "lox_main", 0]]}
         engine = self._engine(
-            tmp_path, abort=needs_mains, actuators_path=REPO_ACTUATORS
+            tmp_path, abort=needs_mains, actuators_path=unstepped_repo_actuators(tmp_path)
         )
         engine.abort()
         assert any("can't close lox_main" in e for e in engine.event_log)
@@ -1361,15 +1362,15 @@ class TestMockStepperDefaults:
     """--mock fills missing step counts so sequences run; hardware stays strict."""
 
     @staticmethod
-    def _engine(mock_defaults):
+    def _engine(mock_defaults, tmp_path):
         return Engine(
-            channels_path=FULL_CHANNELS, actuators_path=REPO_ACTUATORS,
+            channels_path=FULL_CHANNELS, actuators_path=unstepped_repo_actuators(tmp_path),
             sequence_dir=os.path.join(os.path.dirname(REPO_ACTUATORS), "sequences"),
             mock_stepper_defaults=mock_defaults,
         )
 
-    def test_mock_can_fire_the_shipped_sequence(self):
-        engine = self._engine(True)
+    def test_mock_can_fire_the_shipped_sequence(self, tmp_path):
+        engine = self._engine(True, tmp_path)
         assert engine.unwired_actuators == []
         assert any("MOCK: lox_main" in e for e in engine.event_log)
         engine.fire()
@@ -1378,8 +1379,8 @@ class TestMockStepperDefaults:
         finally:
             engine.stop_sequence()
 
-    def test_without_the_flag_the_mains_stay_unwired(self):
-        unwired = sorted(self._engine(False).unwired_actuators)
+    def test_without_the_flag_the_mains_stay_unwired(self, tmp_path):
+        unwired = sorted(self._engine(False, tmp_path).unwired_actuators)
         assert unwired == ["fuel_main", "lox_main"]
 
 

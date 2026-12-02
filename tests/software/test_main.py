@@ -174,6 +174,7 @@ class TestServerStartup:
 
         assert calls == [("daq.api:app", {
             "host": "127.0.0.1", "port": 9123, "log_level": "warning",
+            "timeout_graceful_shutdown": 2,
         })]
         assert not engine._device.is_connected
         assert not logger._running
