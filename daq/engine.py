@@ -782,15 +782,27 @@ class Engine:
     def stop_sequence(self) -> dict:
         """
         Pause fire in place. Both igniter lines are de-energised; every other
-        output and the recording are left as they are.
+        output and the recording are left as they are. If no sequence is
+        active, reset the fire timer to T=0.
 
         Raises:
-            RuntimeError: no fire is running, or it's past its last action.
+            RuntimeError: a non-fire sequence is running, or fire is past its
+                          last action.
         """
         with self._lock:
-            if not (self._sequence_active and self._sequence_name == "fire"):
+            if not self._sequence_active:
+                self._fire_t0 = None
+                self._fire_position_s = 0.0
+                self._fire_next_idx = 0
+                reset_timer = True
+            elif self._sequence_name != "fire":
                 raise RuntimeError("No fire sequence is active")
-            self._refuse_if_actions_done()
+            else:
+                self._refuse_if_actions_done()
+                reset_timer = False
+        if reset_timer:
+            return self.sequence_status()
+
         self._pause_flag.set()
         thread = self._sequence_thread
         if thread and thread.is_alive():

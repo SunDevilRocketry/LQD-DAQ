@@ -235,6 +235,17 @@ class TestAPI:
         finally:
             api_client.post("/sequence/stop")   # fast: no abort.yaml tail to drain
 
+    def test_sequence_stop_resets_timer_when_idle(self, api_client):
+        _ensure_idle(api_client)
+        seek = api_client.post("/sequence/time", json={"seconds": 5.0})
+        assert seek.status_code == 200
+        assert seek.json()["sequence_time_ms"] == 5000
+
+        stopped = api_client.post("/sequence/stop")
+
+        assert stopped.status_code == 200
+        assert stopped.json()["sequence_time_ms"] == 0
+
     def test_sequence_time_forward_while_running_replays_and_keeps_ticking(self, api_client):
         _ensure_idle(api_client)
         _start(api_client, "/fire")

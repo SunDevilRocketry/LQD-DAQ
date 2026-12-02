@@ -16,7 +16,7 @@ HTTP API over the Engine (FastAPI).
   POST /fire              fire.yaml from T=0
   POST /abort             abort.yaml, or all-off if it can't run
   POST /sequence/start    resume fire; on_mismatch: refuse / keep / converge
-  POST /sequence/stop     pause fire in place
+  POST /sequence/stop     pause fire, or reset its timer when idle
   POST /sequence/time     seek the fire clock (forward-only while running)
   POST /sequence/step     seek to a named step
   POST /tare              tare load cells
@@ -414,7 +414,11 @@ def post_sequence_start(req: Optional[SequenceStartRequest] = None):
 
 @app.post("/sequence/stop")
 def post_sequence_stop():
-    """Pause fire: igniter off, other outputs and recording kept. 423 if busy."""
+    """
+    Pause fire: igniter off, other outputs and recording kept. 423 if busy.
+    
+    Note: Resets timer if idle.
+    """
     eng = _require_engine()
     try:
         with _control_guard():
