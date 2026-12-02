@@ -19,6 +19,7 @@ from typing import Optional, Sequence
 
 from labjack import ljm
 
+from daq.hardware.base import HardwareInterface
 from daq.manifest import (
     ActuatorReading,
     ActuatorSpec,
@@ -88,7 +89,7 @@ def _ef_prefix(name: str) -> str:
     return f"DIO{_dio_number(name)}"
 
 
-class LabJackT7:
+class LabJackT7(HardwareInterface):
     """LabJack T7 driver; same public interface as MockLabJack."""
 
     def __init__(

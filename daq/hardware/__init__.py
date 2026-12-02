@@ -11,6 +11,8 @@ Falls back to MockLabJack transparently if LJM is unavailable.
 Usage:
     from daq.hardware import Device, USING_MOCK
 """
+
+from daq.hardware.base import HardwareInterface
  
 try:
     from labjack.ljm.ljm import _staticLib                  # Probe LJM driver availability; import * hides this name
@@ -24,5 +26,5 @@ except ImportError:
     from daq.hardware.mock import MockLabJack as Device     # type: ignore[assignment]
     USING_MOCK = True
  
-__all__ = ["Device", "USING_MOCK"]
+__all__ = ["Device", "USING_MOCK", "HardwareInterface"]
  
