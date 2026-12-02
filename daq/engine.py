@@ -547,12 +547,24 @@ class Engine:
 
     def write_actuator(self, name: str, state: int) -> None:
         """
-        Manual command: 1 = energise, 0 = de-energise. Refused mid-sequence.
+        Manual command: 1 = energise, 0 = de-energise. An active fire is
+        paused first; manual commands remain refused during other sequences.
 
         Raises:
-            RuntimeError: If a sequence is currently active, or if the
-                          actuator is a stepper still executing a move.
+            RuntimeError: If a non-fire sequence is active, or if the actuator
+                          is a stepper still executing a move.
         """
+        with self._lock:
+            sequence_active = self._sequence_active
+            sequence_name = self._sequence_name
+        if sequence_active:
+            if sequence_name != "fire":
+                raise RuntimeError(
+                    "Cannot send manual commands while a sequence is running. "
+                    "Send ABORT first."
+                )
+            self.stop_sequence()
+
         with self._lock:
             if self._sequence_active:
                 raise RuntimeError(
@@ -786,8 +798,7 @@ class Engine:
         active, reset the fire timer to T=0.
 
         Raises:
-            RuntimeError: a non-fire sequence is running, or fire is past its
-                          last action.
+            RuntimeError: a non-fire sequence is running.
         """
         with self._lock:
             if not self._sequence_active:
@@ -798,7 +809,6 @@ class Engine:
             elif self._sequence_name != "fire":
                 raise RuntimeError("No fire sequence is active")
             else:
-                self._refuse_if_actions_done()
                 reset_timer = False
         if reset_timer:
             return self.sequence_status()
@@ -1777,6 +1787,12 @@ class Engine:
                     if is_fire:
                         with self._lock:
                             self._fire_state = FIRE_ABORTED
+                    self._sequence_paused()
+                    return
+                if self._pause_flag.is_set() and is_fire:
+                    self._log(f"Sequence '{name}' paused during post-record")
+                    with self._lock:
+                        self._fire_state = FIRE_PAUSED
                     self._sequence_paused()
                     return
                 time.sleep(0.05)

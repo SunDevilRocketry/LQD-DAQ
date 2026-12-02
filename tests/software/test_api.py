@@ -217,6 +217,26 @@ class TestAPI:
         assert r.status_code == 409
         api_client.post("/sequence/stop")
 
+    def test_manual_actuator_command_stops_fire(self, api_client):
+        _ensure_idle(api_client)
+        _start(api_client, "/fire")
+
+        r = api_client.post("/actuator", json={"name": "fuel_vent", "state": 1})
+
+        assert r.status_code == 200
+        assert api_module._engine._sequence_active is False
+        assert api_module._engine._device.actuator_states()["fuel_vent"].state == 1
+
+    def test_manual_actuator_command_is_rejected_during_abort(self, api_client):
+        _ensure_idle(api_client)
+        assert api_client.post("/abort").status_code == 200
+        assert api_module._engine._sequence_name == "abort"
+
+        r = api_client.post("/actuator", json={"name": "fuel_vent", "state": 1})
+
+        assert r.status_code == 409
+        _ensure_idle(api_client)
+
     def test_sequence_get_returns_named_steps(self, api_client):
         r = api_client.get("/sequence")
         assert r.status_code == 200
