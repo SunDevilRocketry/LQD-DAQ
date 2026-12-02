@@ -621,9 +621,21 @@ class TestActuatorNormalState:
         with pytest.raises(ValueError, match="invalid normal"):
             load_actuators(self._manifest(tmp_path, normal="ajar"))
 
-    def test_shipped_manifest_leaves_every_resting_state_unconfirmed(self):
+    def test_shipped_manifest_marks_the_purges_and_vents_normally_open(self):
         engine = make_engine(actuators_path=REPO_ACTUATORS)
-        assert all(spec.normal is None for spec in engine.actuator_specs)
+        normals = {spec.id: spec.normal for spec in engine.actuator_specs}
+        assert {a for a, n in normals.items() if n == "open"} == {
+            "fuel_purge", "lox_purge", "fuel_vent", "tank_depress",
+        }
+        assert all(n is None for a, n in normals.items()
+                   if a not in ("fuel_purge", "lox_purge", "fuel_vent", "tank_depress"))
+
+    def test_logs_word_normally_open_valves_by_how_they_move(self):
+        engine = make_engine(actuators_path=REPO_ACTUATORS)
+        assert engine._word("fuel_vent", 1) == "CLOSED"
+        assert engine._word("fuel_vent", 0) == "OPEN"
+        assert engine._word("lox_press", 1) == "OPEN"
+        assert engine._word("lox_main", 0) == "CLOSED"
 
 
 class TestDerivedChannels:
@@ -1256,6 +1268,15 @@ class TestAbortAndDeenergize:
         assert self._state(engine, "lox_main") == 0
         assert any("lox_main -> CLOSED" in e for e in engine.event_log)
 
+    def test_abort_leaves_an_already_closed_main_where_it_is(self, tmp_path):
+        close_mains = {"post_record_seconds": 0, "steps": [[0.0, "lox_main", 0]]}
+        engine = self._engine(tmp_path, abort=close_mains)
+
+        engine.abort()
+        time.sleep(0.05)   # a re-run stroke would still be moving (400 steps at 2000 Hz)
+
+        assert engine._device.actuator_states()["lox_main"].moving is False
+
     def test_fallback_abort_reports_unwired_mains(self, tmp_path):
         needs_mains = {"post_record_seconds": 0, "steps": [[0.0, "lox_main", 0]]}
         engine = self._engine(
@@ -1840,3 +1861,30 @@ class TestShutdown:
         assert writes.count(("lox_purge", 0)) == 1
         close = self._close_index(events)
         assert all(e[0] != "write" for e in events[close:])
+
+
+class TestNudgeMain:
+    """Nudge re-zeroes a main on its photogate without changing open/closed."""
+
+    def setup_method(self):
+        self.engine = make_engine()
+
+    def test_nudge_moves_without_changing_state(self):
+        self.engine.nudge_main("lox_main", "open", 10)
+        reading = self.engine._device.actuator_states()["lox_main"]
+        assert reading.state == 0 and reading.moving is True
+        assert any("Nudge: lox_main 10 steps toward open" in e for e in self.engine.event_log)
+
+    @pytest.mark.parametrize("direction, steps", [("left", 5), ("open", 0), ("close", 51)])
+    def test_nudge_rejects_bad_input(self, direction, steps):
+        with pytest.raises(ValueError):
+            self.engine.nudge_main("lox_main", direction, steps)
+
+    def test_nudge_refuses_a_solenoid(self):
+        with pytest.raises(RuntimeError, match="not a wired main"):
+            self.engine.nudge_main("lox_purge", "open", 5)
+
+    def test_nudge_refuses_a_moving_main(self):
+        self.engine.write_actuator("lox_main", 1)
+        with pytest.raises(RuntimeError, match="still moving"):
+            self.engine.nudge_main("lox_main", "close", 5)

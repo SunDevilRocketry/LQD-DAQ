@@ -256,12 +256,26 @@ class MockLabJack:
             )
 
         with self._lock:
+            # Like the T7: a stepper already in that state doesn't move again.
+            if spec.type == PULSE_STEPPER and self._actuators.get(name) == state:
+                return
             self._actuators[name] = state
             if spec.type == PULSE_STEPPER:
                 self._move_deadline[name] = (
                     time.perf_counter() + self._move_duration(spec, state)
                 )
         print(f"[MOCK] {name} -> {'OPEN' if state else 'CLOSED'}")
+
+    def nudge_stepper(self, name: str, toward_open: bool, steps: int) -> None:
+        """Mirrors LabJackT7.nudge_stepper(): a timed move, state unchanged."""
+        spec = self._actuator_specs.get(name)
+        if spec is None:
+            raise KeyError(f"Unknown actuator: '{name}'")
+        if spec.type != PULSE_STEPPER or not spec.is_wired:
+            raise RuntimeError(f"'{name}' is not a wired main valve")
+        with self._lock:
+            self._move_deadline[name] = time.perf_counter() + steps / spec.pulse_freq_hz
+        print(f"[MOCK] {name} nudged {steps} steps toward {'open' if toward_open else 'closed'}")
 
     def read_actuator(self, name: str) -> int:
         """Commanded state: 1 = energised, 0 = de-energised."""

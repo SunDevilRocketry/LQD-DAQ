@@ -508,3 +508,38 @@ class TestLifecycle:
         device.close()
 
         assert not device.is_connected and device._handle is None
+
+
+class TestStepperMoves:
+    """A repeat command never re-runs the stroke; a nudge moves without changing state."""
+
+    @staticmethod
+    def _device():
+        device = LabJackT7([], [_stepper()])
+        device._handle = 1
+        device._configure_steppers()
+        return device
+
+    def test_repeating_the_current_state_sends_no_pulses(self, writes):
+        device = self._device()
+        device.write_actuator("lox_main", 1)
+        writes.clear()
+        device.write_actuator("lox_main", 1)
+        device.write_actuator("lox_main", 0)
+        bursts = [v for name, v in writes if name == "DIO3_EF_CONFIG_C"]
+        assert bursts == [400], "only the close is a new stroke"
+
+    def test_nudge_sends_its_steps_without_changing_state(self, writes):
+        device = self._device()
+        writes.clear()
+        device.nudge_stepper("lox_main", toward_open=True, steps=7)
+        regs = dict(writes)
+        assert regs["DIO3_EF_CONFIG_C"] == 7
+        assert regs["FIO2"] == 1            # DIR high = toward open
+        assert device.read_actuator("lox_main") == 0
+        assert device.actuator_states()["lox_main"].moving is True
+
+    def test_nudge_refuses_a_solenoid(self):
+        device = LabJackT7([], [ActuatorSpec(id="lox_purge", type=BINARY_DIO, dio="EIO2")])
+        with pytest.raises(RuntimeError, match="not a wired main"):
+            device.nudge_stepper("lox_purge", toward_open=True, steps=5)

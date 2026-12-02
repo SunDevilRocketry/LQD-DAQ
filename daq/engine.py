@@ -89,6 +89,9 @@ _MIN_STREAM_HZ = 200
 # cart).
 _BACKLOG_WARN_S = 0.25
 
+# Largest single nudge (about 15 degrees on the mains); bigger moves are open/close.
+_NUDGE_MAX_STEPS = 50
+
 # LJM's missing-sample sentinel.
 _MISSING_SAMPLE = -9999.0
 
@@ -563,7 +566,7 @@ class Engine:
                     if reading.state == state:
                         self._log(
                             f"Manual: {name} already "
-                            f"{'OPEN' if state else 'CLOSED'} - command ignored "
+                            f"{self._word(name, state)} - command ignored "
                             f"rather than re-running the step burst"
                         )
                         return
@@ -574,8 +577,39 @@ class Engine:
                         )
 
             self._device.write_actuator(name, state)
-            self._log(f"Manual: {name} -> {'OPEN' if state else 'CLOSED'}",
+            self._log(f"Manual: {name} -> {self._word(name, state)}",
                       source="manual", actuator=name, state=state)
+
+    def nudge_main(self, name: str, direction: str, steps: int) -> None:
+        """
+        Move a main a few steps toward open or closed without changing its
+        open/closed state, to re-zero it on its photogate. Refused mid-sequence.
+
+        Raises:
+            KeyError:     If name is not a recognised actuator.
+            ValueError:   If direction or steps is out of range.
+            RuntimeError: If a sequence is running, or it isn't a wired main, or it's moving.
+        """
+        if direction not in ("open", "close"):
+            raise ValueError("direction must be 'open' or 'close'")
+        if not 1 <= steps <= _NUDGE_MAX_STEPS:
+            raise ValueError(f"steps must be 1-{_NUDGE_MAX_STEPS}")
+        with self._lock:
+            if self._sequence_active:
+                raise RuntimeError(
+                    "Cannot nudge while a sequence is running. Send ABORT first."
+                )
+            reading = self._device.actuator_states().get(name)
+            if reading is not None and reading.moving:
+                raise RuntimeError(f"'{name}' is still moving - wait for it to finish")
+            self._device.nudge_stepper(name, direction == "open", steps)
+            self._log(f"Nudge: {name} {steps} steps toward {'open' if direction == 'open' else 'closed'}",
+                      source="manual", actuator=name)
+
+    def _word(self, name: str, state: int) -> str:
+        """OPEN/CLOSED as the valve moves: a normally-open valve closes when energised."""
+        normally_open = any(s.id == name and s.normal == "open" for s in self._actuators)
+        return "OPEN" if bool(state) != normally_open else "CLOSED"
 
     def _is_stepper(self, name: str) -> bool:
         """True if `name` is a pulse_stepper."""
@@ -716,7 +750,7 @@ class Engine:
                     self._device.write_actuator(d["actuator"], d["expected"])
                     self._log(
                         f"Resume: {d['actuator']} -> "
-                        f"{'OPEN' if d['expected'] else 'CLOSED'} (converge)",
+                        f"{self._word(d['actuator'], d['expected'])} (converge)",
                         source="converge", actuator=d["actuator"],
                         state=d["expected"],
                     )
@@ -836,7 +870,7 @@ class Engine:
                 self._device.write_actuator(act_name, state)
                 self._log(
                     f"[fire] T+{target_t:.2f}s  "
-                    f"{act_name} -> {'OPEN' if state else 'CLOSED'} (jump)",
+                    f"{act_name} -> {self._word(act_name, state)} (jump)",
                     source="fire", actuator=act_name, state=state,
                 )
             except Exception as exc:
@@ -961,7 +995,7 @@ class Engine:
         for name in names:
             try:
                 self._device.write_actuator(name, 0)
-                self._log(f"ABORT: {name} -> CLOSED",
+                self._log(f"ABORT: {name} -> {self._word(name, 0)}",
                           source="abort", actuator=name, state=0)
             except Exception as exc:
                 self._log(f"ABORT: {name} write failed: {exc}")
@@ -1706,7 +1740,7 @@ class Engine:
                     self._device.write_actuator(act_name, state)
                     self._log(
                         f"[{name}] T+{target_t:.2f}s  "
-                        f"{act_name} -> {'OPEN' if state else 'CLOSED'}",
+                        f"{act_name} -> {self._word(act_name, state)}",
                         source=name, actuator=act_name, state=state,
                     )
                 except Exception as exc:

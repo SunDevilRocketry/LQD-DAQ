@@ -11,6 +11,7 @@ HTTP API over the Engine (FastAPI).
   GET  /logger            recording status
   GET  /sequence          fire.yaml phases
   POST /actuator          manual command (409 mid-sequence)
+  POST /actuator/nudge    move a main a few steps, state unchanged (re-zero)
   POST /deenergize        halt any sequence, de-energise everything
   POST /fire              fire.yaml from T=0
   POST /abort             abort.yaml, or all-off if it can't run
@@ -128,6 +129,12 @@ app.add_middleware(
 class ActuatorCommand(BaseModel):
     name:  str
     state: int   # 1 = energise, 0 = de-energise
+
+
+class NudgeCommand(BaseModel):
+    name: str
+    direction: Literal["open", "close"]
+    steps: int = 5
 
 
 class CalibrationUpdate(BaseModel):
@@ -322,6 +329,29 @@ def post_actuator(cmd: ActuatorCommand):
     except KeyError as exc:
         raise HTTPException(status_code=422, detail=f"Unknown actuator: {exc}")
     return {"ok": True, "name": cmd.name, "state": cmd.state}
+
+
+@app.post("/actuator/nudge")
+def post_actuator_nudge(cmd: NudgeCommand):
+    """
+    Body {"name": main id, "direction": "open"|"close", "steps": 1-50}: move a
+    main a few steps without changing its open/closed state (re-zero on the
+    photogate). 409 mid-sequence, moving or not a wired main; 422 bad input;
+    423 if the control lock is busy.
+    """
+    eng = _require_engine()
+    try:
+        with _control_guard():
+            eng.nudge_main(cmd.name, cmd.direction, cmd.steps)
+    except _ControlLockBusy:
+        return _busy()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=422, detail=f"Unknown actuator: {exc}")
+    return {"ok": True, "name": cmd.name, "direction": cmd.direction, "steps": cmd.steps}
 
 
 @app.post("/deenergize")

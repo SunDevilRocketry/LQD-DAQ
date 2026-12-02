@@ -372,10 +372,32 @@ class LabJackT7:
             hw_state = 0 if state == 1 else 1   # active-low
             ljm.eWriteName(self._handle, spec.dio, hw_state)
         else:
+            with self._lock:
+                already = self._actuators.get(name) == state
+            # A repeat would drive the main a full stroke past its stop (e.g. abort re-closing a closed main).
+            if already:
+                return
             self._start_pulse_burst(spec, state)
 
         with self._lock:
             self._actuators[name] = state
+
+    def nudge_stepper(self, name: str, toward_open: bool, steps: int) -> None:
+        """
+        Move a main `steps` pulses toward open or closed without changing its
+        open/closed state, to re-zero it on its photogate.
+
+        Raises:
+            KeyError:      If name is not a recognised actuator.
+            RuntimeError:  If it isn't a wired stepper.
+            ljm.LJMError:  If the LJM write fails.
+        """
+        spec = self._actuator_specs.get(name)
+        if spec is None:
+            raise KeyError(f"Unknown actuator: '{name}'")
+        if spec.type != PULSE_STEPPER or not spec.is_wired:
+            raise RuntimeError(f"'{name}' is not a wired main valve")
+        self._start_pulse_burst(spec, 1 if toward_open else 0, steps)
 
     def read_actuator(self, name: str) -> int:
         """Returns the cached software state of a given actuator."""
@@ -491,13 +513,15 @@ class LabJackT7:
             if spec.ena_dio is not None:
                 ljm.eWriteName(self._handle, spec.ena_dio, 1)   # start disabled
 
-    def _start_pulse_burst(self, spec: ActuatorSpec, state: int) -> None:
+    def _start_pulse_burst(self, spec: ActuatorSpec, state: int, steps: Optional[int] = None) -> None:
         """
-        Arm a fixed-count Pulse Out burst (open-loop) on one STEP line.
+        Arm a fixed-count Pulse Out burst (open-loop) on one STEP line: DIR from
+        state, `steps` pulses (default: the open/close stroke).
 
         Leaves CLOCK0 alone so the other stepper's burst isn't cut short.
         """
-        steps = spec.steps_open if state == 1 else spec.steps_close
+        if steps is None:
+            steps = spec.steps_open if state == 1 else spec.steps_close
         roll  = self._pulse_roll
 
         # DIR first, so it's settled before the first STEP edge.

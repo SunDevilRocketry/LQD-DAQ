@@ -82,6 +82,15 @@ class TestAPI:
             api_module.set_engine(prev_engine, prev_logger)
         assert sorted(data["unwired_actuators"]) == ["fuel_main", "lox_main"]
 
+    def test_nudge_moves_a_main_and_rejects_bad_requests(self, api_client):
+        r = api_client.post("/actuator/nudge", json={"name": "fuel_main", "direction": "close", "steps": 5})
+        assert r.status_code == 200 and r.json()["steps"] == 5
+        assert api_client.get("/actuators").json()["fuel_main"]["state"] == 0
+        assert api_client.post("/actuator/nudge", json={"name": "fuel_main", "direction": "left"}).status_code == 422
+        assert api_client.post("/actuator/nudge", json={"name": "fuel_main", "direction": "open", "steps": 0}).status_code == 422
+        assert api_client.post("/actuator/nudge", json={"name": "fuel_purge", "direction": "open"}).status_code == 409
+        assert api_client.post("/actuator/nudge", json={"name": "nope", "direction": "open"}).status_code == 422
+
     def test_snapshot_channels_are_manifest_keyed(self, api_client):
         r = api_client.get("/snapshot")
         assert r.status_code == 200

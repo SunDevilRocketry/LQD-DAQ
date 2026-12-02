@@ -260,6 +260,15 @@ class TestMockStepper:
         self.device.write_actuator("lox_purge", 1)
         assert self.device.actuator_states()["lox_purge"].moving is False
 
+    def test_repeating_the_current_state_does_not_move(self):
+        self.device.write_actuator("lox_main", 0)   # starts closed
+        assert self.device.actuator_states()["lox_main"].moving is False
+
+    def test_nudge_moves_without_changing_state(self):
+        self.device.nudge_stepper("lox_main", toward_open=True, steps=20)
+        reading = self.device.actuator_states()["lox_main"]
+        assert reading.state == 0 and reading.moving is True
+
     def test_photogate_blocked_only_while_closed_and_idle(self):
         level = lambda: self.device.read_dio_inputs()["pos_lox_main"]
         assert level() == 1

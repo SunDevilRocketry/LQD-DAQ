@@ -7,12 +7,12 @@ actuators:
   # -- Valves, via 70G-OAC5 modules on the RB12 --
   - id: fuel_purge
     type: binary_dio
-    normal: null
+    normal: open
     dio: EIO1          # RB12 slot R1, ASCO 8320G184
     relay: "70G-OAC5"
   - id: lox_purge
     type: binary_dio
-    normal: null
+    normal: open
     dio: EIO2          # RB12 slot R2, ASCO 8320G184
     relay: "70G-OAC5"
   - id: fuel_press
@@ -27,7 +27,7 @@ actuators:
     relay: "70G-OAC5"
   - id: fuel_vent
     type: binary_dio
-    normal: null
+    normal: open
     dio: EIO7          # RB12 slot R7, ASCO 8320G184
     relay: "70G-OAC5"
     position_feedback:
@@ -36,7 +36,7 @@ actuators:
       note: "coil power via the R10 input module; display and log warnings only"
   - id: tank_depress
     type: binary_dio
-    normal: null
+    normal: open
     dio: CIO1          # RB12 slot R9, Atlantic 4V210-08 -> AT actuator
     relay: "70G-OAC5"
 
