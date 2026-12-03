@@ -4,7 +4,7 @@ daq/hardware/interface.py
 LabJack T7 driver (LJM). Same public interface as hardware/mock.py; keep
 the two in sync. Channels and actuators with a null pin are skipped.
 
-binary_dio lines are active-low; this layer inverts so 1 = energised.
+binary_dio lines are active-low unless active_high; this layer maps 1 = energised.
 The watchdog covers binary_dio lines only: stepper lines stay out until
 watchdog vs DIO_EF Pulse Out is bench-tested.
 """
@@ -145,9 +145,13 @@ class LabJackT7:
 
         # Watchdog mask: binary_dio lines only (valves, igniter).
         self._actuator_mask = 0
+        self._safe_state_mask = 0   # bits driven high when safe (active-low lines)
         for spec in actuators:
             if spec.type == BINARY_DIO and spec.dio is not None:
-                self._actuator_mask |= 1 << _dio_number(spec.dio)
+                bit = 1 << _dio_number(spec.dio)
+                self._actuator_mask |= bit
+                if not spec.active_high:
+                    self._safe_state_mask |= bit
 
     @staticmethod
     def _warn_unwired(
@@ -369,7 +373,7 @@ class LabJackT7:
             )
 
         if spec.type == BINARY_DIO:
-            hw_state = 0 if state == 1 else 1   # active-low
+            hw_state = state if spec.active_high else 1 - state
             ljm.eWriteName(self._handle, spec.dio, hw_state)
         else:
             with self._lock:
@@ -564,7 +568,7 @@ class LabJackT7:
 
     def _safe_all_hardware(self) -> None:
         """
-        Drive every binary_dio line high (de-energised) and stop stepper
+        Drive every binary_dio line to de-energised and stop stepper
         bursts. The cached states drop to 0 only if every write succeeded.
         """
         if self._handle is None:
@@ -573,7 +577,7 @@ class LabJackT7:
         for spec in self._actuator_specs.values():
             try:
                 if spec.type == BINARY_DIO and spec.dio is not None:
-                    ljm.eWriteName(self._handle, spec.dio, 1)   # active-low: 1 = safe
+                    ljm.eWriteName(self._handle, spec.dio, 0 if spec.active_high else 1)
                 elif spec.type == PULSE_STEPPER and spec.is_wired:
                     ljm.eWriteName(self._handle, f"{_ef_prefix(spec.step_dio)}_EF_ENABLE", 0)
                     if spec.ena_dio is not None:
@@ -589,7 +593,7 @@ class LabJackT7:
 
     def _arm_watchdog(self) -> None:
         """
-        Arm the watchdog to drive the binary_dio lines high on comms loss.
+        Arm the watchdog to drive the binary_dio lines safe on comms loss.
         The *_DEFAULT registers live in flash, so only differing ones are
         written. It stays armed after exit, so the cart fails safe.
         """
@@ -606,7 +610,7 @@ class LabJackT7:
             # Inhibit every line outside the mask.
             "WATCHDOG_DIO_INHIBIT_DEFAULT":   (~self._actuator_mask) & 0xFFFFFFFF,
             "WATCHDOG_DIO_DIRECTION_DEFAULT": self._actuator_mask,
-            "WATCHDOG_DIO_STATE_DEFAULT":     self._actuator_mask,
+            "WATCHDOG_DIO_STATE_DEFAULT":     self._safe_state_mask,
         }
         changed = {
             name: value for name, value in desired.items()

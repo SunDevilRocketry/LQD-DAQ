@@ -100,6 +100,7 @@ class ActuatorSpec:
     # De-energised state: "open" / "closed" / None. Reported only.
     normal:        Optional[str]   = None
     dio:           Optional[str]   = None   # binary_dio
+    active_high:   bool            = False  # binary_dio: pin high = energised (default active-low)
     step_dio:      Optional[str]   = None   # pulse_stepper
     dir_dio:       Optional[str]   = None
     ena_dio:       Optional[str]   = None   # optional; None = ENA unconnected
@@ -248,6 +249,7 @@ def load_actuators(path: str) -> list[ActuatorSpec]:
             type          = atype,
             normal        = normal,
             dio           = entry.get("dio"),
+            active_high   = entry.get("active_high") is True,
             step_dio      = entry.get("step_dio"),
             dir_dio       = entry.get("dir_dio"),
             ena_dio       = entry.get("ena_dio"),

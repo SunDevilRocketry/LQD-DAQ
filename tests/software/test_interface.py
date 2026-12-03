@@ -74,7 +74,8 @@ class TestWatchdogMask:
         _fake_t7(monkeypatch, registers)
         device._arm_watchdog()
         assert registers["WATCHDOG_DIO_DIRECTION_DEFAULT"] == expected
-        assert registers["WATCHDOG_DIO_STATE_DEFAULT"] == expected
+        # ignition_fire (MIO1) is active-high: the watchdog drives it low.
+        assert registers["WATCHDOG_DIO_STATE_DEFAULT"] == expected & ~_mask("MIO1")
         assert registers["WATCHDOG_DIO_INHIBIT_DEFAULT"] == (~expected) & 0xFFFFFFFF
         assert registers["WATCHDOG_RESET_ENABLE_DEFAULT"] == 0
         assert registers["WATCHDOG_ENABLE_DEFAULT"] == 1
@@ -267,6 +268,20 @@ class TestSafingCache:
         device = self._device()
         device._safe_all_hardware()
         assert device.read_actuator("fuel_vent") == 0
+
+    def test_active_high_igniter_fires_high_and_safes_low(self, monkeypatch):
+        registers = {}
+        _fake_t7(monkeypatch, registers)
+        device = LabJackT7([], load_actuators(REPO_ACTUATORS))
+        device._handle = 1
+        device.write_actuator("ignition_fire", 1)
+        assert registers["MIO1"] == 1
+        device.write_actuator("ignition_fire", 0)
+        assert registers["MIO1"] == 0
+        device.write_actuator("ignition_fire", 1)
+        device._safe_all_hardware()
+        assert registers["MIO1"] == 0
+        assert registers["EIO7"] == 1   # active-low valves still safe high
 
     def test_failed_safing_keeps_the_cache(self, monkeypatch):
         def fail(handle, name, value):
@@ -476,7 +491,10 @@ class TestLifecycle:
         assert device.serial_number == str(_FakeLJM.SERIAL)
         valves = [s.dio for s in load_actuators(REPO_ACTUATORS)
                   if s.type == BINARY_DIO and s.dio is not None]
-        assert valves and all(fake_ljm.registers[dio] == 1 for dio in valves)
+        assert valves and all(
+            fake_ljm.registers[s.dio] == (0 if s.active_high else 1)
+            for s in load_actuators(REPO_ACTUATORS)
+            if s.type == BINARY_DIO and s.dio is not None)
 
         writes = [name for name, _ in fake_ljm.writes()]
         last_safe = max(i for i, name in enumerate(writes) if name in valves)

@@ -50,7 +50,8 @@ actuators:
     type: binary_dio
     normal: null
     dio: MIO1          # CB37 pin 4
-    notes: "igniter FIRE_n -> Qb gate; fires only while ignition_arm is also energised"
+    active_high: true  # NMOS low-side igniter: pin high fires, 10k gate pull-down
+    notes: "FIRE_CMD -> IRLZ44N gate; e-match fires while high"
 
   # -- Mains: DM860T steppers (v1 LOX, v3 fuel). ENA unconnected. --
   - id: lox_main
