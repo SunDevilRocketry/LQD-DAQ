@@ -30,11 +30,11 @@ steps:
   - name: main_valves_close
     actions:
       - [10.05, "lox_main",  0]
-      - [10.10, "fuel_main", 0]
+      - [10.05, "fuel_main", 0]
   - name: purge_reopen
     actions:
-      - [10.10, "lox_purge",  0]
-      - [10.15, "fuel_purge", 0]
+      - [10.20, "lox_purge",  0]
+      - [10.20, "fuel_purge", 0]
   - name: press_close
     actions:
       - [11.05, "lox_press",  0]

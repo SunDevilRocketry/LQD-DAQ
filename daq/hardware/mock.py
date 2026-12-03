@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Sun Devil Rocketry
 """
 daq/hardware/mock.py
 
@@ -16,6 +18,7 @@ import time
 import threading
 from typing import Optional, Sequence
 
+from daq.hardware.base import HardwareInterface
 from daq.manifest import (
     ActuatorReading,
     ActuatorSpec,
@@ -87,7 +90,7 @@ _CJC_DRIFT_C = 1.0               # slow +/-1 C swing, like a warming T7
 _STREAM_HZ         = 500
 
 
-class MockLabJack:
+class MockLabJack(HardwareInterface):
     """Simulated LabJack T7; same public interface as LabJackT7."""
 
     def __init__(

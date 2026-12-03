@@ -180,9 +180,10 @@ class TestEngine:
         assert not errors, f"Concurrent read errors: {errors}"
 
     def test_sequence_blocks_manual_commands(self):
-        """While a sequence runs, manual write_actuator should raise RuntimeError."""
+        """Manual actuator commands remain blocked during the abort sequence."""
         self.engine.abort()   # the fixture's abort.yaml is runnable and takes ~10 s
         assert self.engine._sequence_active
+        assert self.engine._sequence_name == "abort"
         with pytest.raises(RuntimeError):
             self.engine.write_actuator("lox_main", 1)
 
@@ -920,6 +921,44 @@ class TestFireSequencing:
         assert status["state"] == FIRE_PAUSED
         # Clock freezes at the pause, not back at beta (T+0.06).
         assert status["sequence_time_ms"] >= 150
+
+    def test_manual_actuator_command_pauses_fire_before_toggling(self, tmp_path):
+        engine = self._engine(tmp_path)
+        engine.start_sequence()
+        assert engine._sequence_name == "fire"
+
+        engine.write_actuator("fuel_vent", 1)
+
+        assert engine._sequence_active is False
+        assert engine._fire_state == FIRE_PAUSED
+        assert engine._device.actuator_states()["fuel_vent"].state == 1
+
+    def test_manual_actuator_command_still_rejected_during_abort(self, tmp_path):
+        engine = self._engine(tmp_path)
+        abort_path = tmp_path / "sequences" / "abort.yaml"
+        abort_path.write_text(yaml.safe_dump({
+            "post_record_seconds": 0,
+            "steps": [[100.0, "tank_depress", 0]],
+        }))
+        engine.abort()
+        assert engine._sequence_name == "abort"
+
+        try:
+            with pytest.raises(RuntimeError, match="sequence is running"):
+                engine.write_actuator("fuel_vent", 1)
+        finally:
+            engine._halt_sequence()
+
+    def test_stop_resets_timer_when_no_sequence_is_running(self, tmp_path):
+        engine = self._engine(tmp_path)
+        engine.set_sequence_time(5.0)
+
+        status = engine.stop_sequence()
+
+        assert status["sequence_time_ms"] == 0
+        assert engine._fire_t0 is None
+        assert engine._fire_position_s == 0.0
+        assert engine._fire_next_idx == 0
 
     def test_stop_then_start_resumes_without_replaying_earlier_actions(self, tmp_path):
         engine = self._engine(tmp_path)

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Sun Devil Rocketry
 """
 daq/api.py
 
@@ -10,13 +12,13 @@ HTTP API over the Engine (FastAPI).
   GET  /events            event log
   GET  /logger            recording status
   GET  /sequence          fire.yaml phases
-  POST /actuator          manual command (409 mid-sequence)
+  POST /actuator          manual command (pauses fire; 409 during abort)
   POST /actuator/nudge    move a main a few steps, state unchanged (re-zero)
   POST /deenergize        halt any sequence, de-energise everything
   POST /fire              fire.yaml from T=0
   POST /abort             abort.yaml, or all-off if it can't run
   POST /sequence/start    resume fire; on_mismatch: refuse / keep / converge
-  POST /sequence/stop     pause fire in place
+  POST /sequence/stop     pause fire, or reset its timer when idle
   POST /sequence/time     seek the fire clock (forward-only while running)
   POST /sequence/step     seek to a named step
   POST /tare              tare load cells
@@ -51,6 +53,7 @@ from daq.broadcast import (
     manifest_message,
     system_state_message,
 )
+from daq import __version__
 
 # Seconds of /stream silence before a keep-alive comment.
 _KEEPALIVE_INTERVAL_S = 5.0
@@ -110,7 +113,7 @@ def _publish_state(engine) -> None:
 app = FastAPI(
     title="Liquids DAQ API",
     description="Ground controller data acquisition and sequencing service",
-    version="1.0.0",
+    version=str(__version__),
 )
 
 # Open CORS: test-stand LAN only.
@@ -313,8 +316,9 @@ def get_sequence():
 @app.post("/actuator")
 def post_actuator(cmd: ActuatorCommand):
     """
-    Body {"name": id, "state": 0|1}. 409 mid-sequence, unwired or stepper
-    moving; 422 unknown id; 423 if the control lock is busy.
+    Body {"name": id, "state": 0|1}. Pauses fire before the command; 409
+    during another sequence, if unwired, or if a stepper is moving; 422
+    unknown id; 423 if the control lock is busy.
     """
     eng = _require_engine()
     if cmd.state not in (0, 1):
@@ -414,7 +418,11 @@ def post_sequence_start(req: Optional[SequenceStartRequest] = None):
 
 @app.post("/sequence/stop")
 def post_sequence_stop():
-    """Pause fire: igniter off, other outputs and recording kept. 423 if busy."""
+    """
+    Pause fire: igniter off, other outputs and recording kept. 423 if busy.
+    
+    Note: Resets timer if idle.
+    """
     eng = _require_engine()
     try:
         with _control_guard():
