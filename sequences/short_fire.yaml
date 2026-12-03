@@ -1,4 +1,4 @@
-# sequences/short_fire.yaml: hot-fire timeline, [t_s, actuator_id, state] from
+# sequences/fire.yaml: hot-fire timeline, [t_s, actuator_id, state] from
 # T=0 at /fire; 1 = energise. Step names are /sequence/step targets; a step
 # starts at its earliest action.
 # SDR Liquids 11/24 fire sheet. The purges and vents (fuel_purge, lox_purge,
@@ -30,11 +30,11 @@ steps:
   - name: main_valves_close
     actions:
       - [6.05, "lox_main",  0]
-      - [6.10, "fuel_main", 0]
+      - [6.05, "fuel_main", 0]
   - name: purge_reopen
     actions:
-      - [6.10, "lox_purge",  0]
-      - [6.15, "fuel_purge", 0]
+      - [6.20, "lox_purge",  0]
+      - [6.20, "fuel_purge", 0]
   - name: press_close
     actions:
       - [7.05, "lox_press",  0]
