@@ -21,6 +21,7 @@ from daq.broadcast import (
     SSE_KEEPALIVE,
     Broadcaster,
     manifest_message,
+    sequence_changed_message,
     system_state_message,
 )
 
@@ -105,6 +106,14 @@ class TestEnvelope:
         assert msg["version"] == "1.0"
         assert msg["messageType"] == "manifest"
         assert isinstance(msg["timestamp"], float)
+
+    def test_sequence_changed_message_spec(self):
+        msg = sequence_changed_message("short_fire.yaml")
+        assert msg["origin"] == "LQD-DAQ"
+        assert msg["version"] == "1.0"
+        assert msg["messageType"] == "sequence-changed"
+        assert isinstance(msg["timestamp"], float)
+        assert msg["payload"] == {"filename": "short_fire.yaml"}
 
     def test_manifest_lists_every_channel_and_actuator(self):
         engine = make_engine()
@@ -194,6 +203,23 @@ class TestEnvelope:
 
 class TestStreamEndpoint:
 
+    def test_sequence_selection_sends_a_change_message(self, sse_client):
+        client, _ = sse_client
+        with client.stream("GET", "/stream") as response:
+            messages = iter_messages(response)
+            next(messages)      # manifest
+            next(messages)      # initial state
+            next(messages)      # initial sequence selection
+
+            selected = client.post(
+                "/sequence", json={"filename": "short_fire.yaml"}
+            )
+            assert selected.status_code == 200
+            changed = next(messages)
+
+        assert changed["messageType"] == "sequence-changed"
+        assert changed["payload"] == {"filename": "short_fire.yaml"}
+
     def test_first_frame_is_the_manifest(self, sse_client):
         client, _ = sse_client
         with client.stream("GET", "/stream") as response:
@@ -208,6 +234,16 @@ class TestStreamEndpoint:
             frames = read_frames(response, 2)
         assert [f["messageType"] for f in frames] == ["manifest", "system-state"]
 
+    def test_initial_sequence_changed_message_reports_selected_file(self, sse_client):
+        client, _ = sse_client
+        with client.stream("GET", "/stream") as response:
+            frames = read_frames(response, 3)
+
+        assert [f["messageType"] for f in frames] == [
+            "manifest", "system-state", "sequence-changed",
+        ]
+        assert frames[2]["payload"] == {"filename": "fire.yaml"}
+
     def test_state_frames_keep_arriving(self, sse_client):
         """Batches are pushed as they're processed, ~10 Hz."""
         client, _ = sse_client
@@ -219,7 +255,7 @@ class TestStreamEndpoint:
     def test_streamed_sensors_carry_live_readings(self, sse_client):
         client, _ = sse_client
         with client.stream("GET", "/stream") as response:
-            frames = read_frames(response, 3)
+            frames = read_frames(response, 4)
         payload = frames[-1]["payload"]
         assert payload["streaming"] is True
         assert payload["sensors"]["pt0"]["readout"] is not None
@@ -229,7 +265,7 @@ class TestStreamEndpoint:
         client, engine = sse_client
         engine.write_actuator("lox_main", 1)
         with client.stream("GET", "/stream") as response:
-            frames = read_frames(response, 3)
+            frames = read_frames(response, 4)
         valve = frames[-1]["payload"]["valves"]["lox_main"]
         assert valve["status"] == "open"
         assert valve["moving"] is True
@@ -237,7 +273,7 @@ class TestStreamEndpoint:
     def test_valves_report_normal_resting_state(self, sse_client):
         client, _ = sse_client
         with client.stream("GET", "/stream") as response:
-            frames = read_frames(response, 3)
+            frames = read_frames(response, 4)
         valves = frames[-1]["payload"]["valves"]
         assert valves["tank_depress"]["normal"] == "open"
         assert valves["lox_main"]["normal"] == "closed"
@@ -333,6 +369,21 @@ class TestBroadcaster:
 
         assert results["depth"] == 1
         assert results["value"] == {"n": 3}
+
+    def test_system_state_does_not_replace_a_pending_sequence_change(self):
+        broadcaster = Broadcaster()
+        results = {}
+
+        async def scenario():
+            queue = broadcaster.register()
+            changed = {"messageType": "sequence-changed"}
+            broadcaster._deliver(changed)
+            broadcaster._deliver({"messageType": "system-state"})
+            results["value"] = await queue.get()
+
+        asyncio.run(scenario())
+
+        assert results["value"] == {"messageType": "sequence-changed"}
 
     def test_each_client_gets_its_own_frame(self):
         broadcaster = Broadcaster()

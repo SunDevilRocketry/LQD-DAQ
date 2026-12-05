@@ -72,6 +72,11 @@ def manifest_message(engine) -> dict[str, Any]:
     })
 
 
+def sequence_changed_message(filename: str) -> dict[str, Any]:
+    """Selected fire-sequence YAML filename, sent after a successful selection."""
+    return envelope("sequence-changed", {"filename": filename})
+
+
 def system_state_message(engine) -> dict[str, Any]:
     """
     One system-state frame, per batch and per error tick. On an error tick
@@ -183,9 +188,16 @@ class Broadcaster:
         for queue in queues:
             if queue.full():
                 try:
-                    queue.get_nowait()      # drop the stale frame
+                    previous = queue.get_nowait()
                 except asyncio.QueueEmpty:
-                    pass
+                    previous = None
+                if (
+                    previous is not None
+                    and previous.get("messageType") == "sequence-changed"
+                    and message.get("messageType") == "system-state"
+                ):
+                    queue.put_nowait(previous)
+                    continue
             try:
                 queue.put_nowait(message)
             except asyncio.QueueFull:
