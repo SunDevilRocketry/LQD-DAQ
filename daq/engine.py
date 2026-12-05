@@ -241,6 +241,7 @@ class Engine:
         )
         self._backlog_warned = False
         self._sequence_dir  = sequence_dir
+        self._fire_sequence_file = "fire.yaml"
         self._thresholds    = self._convert_thresholds_to_pa(thresholds or {})
         self._derived_cfg   = derived or {}
         self._labels        = labels or {}
@@ -685,12 +686,13 @@ class Engine:
 
     def dump_fire_sequence(self) -> list[dict]:
         """
-        fire.yaml's phases for GET /sequence; unwired actuators don't block it.
+        The selected fire sequence's phases for GET /sequence; unwired
+        actuators don't block it.
 
         Raises:
             SequenceRefused: If the file can't be parsed.
         """
-        seq_path = os.path.join(self._sequence_dir, "fire.yaml")
+        seq_path = os.path.join(self._sequence_dir, self._fire_sequence_file)
         _steps, _post_s, fire_steps = self._load_or_refuse(
             "fire", seq_path, self._load_fire_sequence
         )
@@ -702,6 +704,80 @@ class Engine:
             }
             for step in fire_steps
         ]
+
+    def list_sequences(self) -> list[dict]:
+        """List selectable fire sequences, excluding the dedicated abort file."""
+        sequences = []
+        for filename in sorted(os.listdir(self._sequence_dir)):
+            if filename == "abort.yaml" or not filename.endswith(".yaml"):
+                continue
+            path = os.path.join(self._sequence_dir, filename)
+            if not os.path.isfile(path):
+                continue
+            try:
+                self._validate_sequence(
+                    filename[:-5], path, self._load_fire_sequence
+                )
+            except SequenceRefused:
+                continue
+            try:
+                with open(path) as sequence_file:
+                    data = yaml.safe_load(sequence_file) or {}
+            except Exception as exc:
+                raise SequenceRefused(
+                    f"Sequence '{filename}' could not be read: {exc}"
+                ) from exc
+            if not isinstance(data, dict):
+                raise SequenceRefused(
+                    f"Sequence '{filename}' must contain a YAML mapping"
+                )
+            sequences.append({
+                "filename": filename,
+                "name": data.get("name") or filename[:-5],
+            })
+        return sequences
+
+    def select_fire_sequence(self, filename: str) -> str:
+        """
+        Select a sequence file for /fire and return its full YAML filename.
+        The file is validated before selection.
+
+        Raises:
+            ValueError: filename is not a plain YAML filename or stem.
+            FileNotFoundError: the sequence file does not exist.
+            SequenceRefused: the sequence cannot be driven.
+            RuntimeError: a sequence is active or still shutting down.
+        """
+        if not isinstance(filename, str) or not filename:
+            raise ValueError("filename must be a non-empty YAML filename")
+        if os.path.basename(filename) != filename:
+            raise ValueError("filename must not include a directory")
+        stem = filename[:-5] if filename.endswith(".yaml") else filename
+        if not stem or stem in {".", ".."}:
+            raise ValueError("filename must be a non-empty YAML filename")
+
+        path = os.path.join(self._sequence_dir, f"{stem}.yaml")
+        with self._lock:
+            thread = self._sequence_thread
+            if self._sequence_active or (thread and thread.is_alive()):
+                raise RuntimeError("Cannot change sequence while one is running")
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Sequence file not found: {stem}.yaml")
+            loaded = self._validate_sequence(
+                stem, path, self._load_fire_sequence
+            )
+            fire_steps = loaded[2]
+            self._fire_sequence_file = f"{stem}.yaml"
+            self._fire_steps = fire_steps
+            self._fire_position_s = 0.0
+            self._fire_next_idx = 0
+        return f"{stem}.yaml"
+
+    @property
+    def selected_fire_sequence_filename(self) -> str:
+        """The currently selected fire-sequence YAML filename."""
+        with self._lock:
+            return self._fire_sequence_file
 
     def sequence_status(self) -> dict:
         """
@@ -1612,7 +1688,7 @@ class Engine:
         """Load and validate fire.yaml; re-read each call so edits apply live."""
         return self._validate_sequence(
             "fire",
-            os.path.join(self._sequence_dir, "fire.yaml"),
+            os.path.join(self._sequence_dir, self._fire_sequence_file),
             self._load_fire_sequence,
         )
 

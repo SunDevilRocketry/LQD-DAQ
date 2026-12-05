@@ -4,6 +4,7 @@
 # SDR Liquids 11/24 fire sheet. The purges and vents (fuel_purge, lox_purge,
 # fuel_vent, tank_depress) are normally open, so 0 = open and 1 = closed for
 # them; press valves, mains and igniter: 1 = on/open.
+name: "Five Second Hotfire"
 post_record_seconds: 5.0
 steps:
   - name: purge_open

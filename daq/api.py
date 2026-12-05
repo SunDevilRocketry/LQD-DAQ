@@ -6,16 +6,18 @@ daq/api.py
 HTTP API over the Engine (FastAPI).
 
   GET  /status            health, sequence state, unwired actuators
-  GET  /stream            SSE: manifest on connect, then system-state per batch
+  GET  /stream            SSE: manifest, system-state per batch, sequence-changed on selection
   GET  /snapshot          latest values (500 if stale)
   GET  /actuators         actuator states
   GET  /events            event log
   GET  /logger            recording status
-  GET  /sequence          fire.yaml phases
+  GET  /sequence          active fire sequence phases
+  GET  /sequence/list     available sequence files
   POST /actuator          manual command (pauses fire; 409 during abort)
   POST /actuator/nudge    move a main a few steps, state unchanged (re-zero)
   POST /deenergize        halt any sequence, de-energise everything
   POST /fire              fire.yaml from T=0
+  POST /sequence          select the fire sequence file
   POST /abort             abort.yaml, or all-off if it can't run
   POST /sequence/start    resume fire; on_mismatch: refuse / keep / converge
   POST /sequence/stop     pause fire, or reset its timer when idle
@@ -51,6 +53,7 @@ from daq.broadcast import (
     Broadcaster,
     format_sse,
     manifest_message,
+    sequence_changed_message,
     system_state_message,
 )
 from daq import __version__
@@ -163,6 +166,10 @@ class SequenceStepRequest(BaseModel):
     name: str
 
 
+class SequenceSelectRequest(BaseModel):
+    filename: str
+
+
 # --------------------------------------------------------
 # Internal Helpers
 # --------------------------------------------------------
@@ -215,15 +222,18 @@ def get_status():
 async def get_stream():
     """
     SSE: manifest + one state frame on connect, then a frame per batch
-    (~20 Hz on the T7, 10 Hz mock), keep-alive comments when idle.
+    (~20 Hz on the T7, 10 Hz mock), sequence-change notices, and keep-alives.
     """
     eng = _require_engine()
 
     async def event_source():
-        queue = _broadcaster.register()
+        with _control_lock:
+            queue = _broadcaster.register()
+            filename = eng.selected_fire_sequence_filename
         try:
             yield format_sse(manifest_message(eng))
             yield format_sse(system_state_message(eng))
+            yield format_sse(sequence_changed_message(filename))
             while True:
                 try:
                     message = await asyncio.wait_for(
@@ -301,10 +311,20 @@ def get_logger_status():
 
 @app.get("/sequence")
 def get_sequence():
-    """fire.yaml phases (409 if it can't be parsed)."""
+    """Active fire sequence phases (409 if it can't be parsed)."""
     eng = _require_engine()
     try:
         return {"steps": eng.dump_fire_sequence()}
+    except SequenceRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.get("/sequence/list")
+def get_sequence_list():
+    """Available sequence files and their optional display names."""
+    eng = _require_engine()
+    try:
+        return {"sequences": eng.list_sequences()}
     except SequenceRefused as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
@@ -368,7 +388,8 @@ def post_deenergize():
 @app.post("/fire")
 def post_fire():
     """
-    Start fire.yaml. 409 if a sequence is running or fire.yaml is refused,
+    Start the selected fire sequence. 409 if a sequence is running or the
+    selected sequence is refused,
     423 if the control lock is busy.
     """
     eng = _require_engine()
@@ -380,6 +401,25 @@ def post_fire():
     except (SequenceRefused, RuntimeError) as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {"ok": True, "sequence": "fire"}
+
+
+@app.post("/sequence")
+def post_sequence(req: SequenceSelectRequest):
+    """Select a sequence file for /fire; only while all sequences are stopped."""
+    eng = _require_engine()
+    try:
+        with _control_guard():
+            filename = eng.select_fire_sequence(req.filename)
+            _broadcaster.publish(sequence_changed_message(filename))
+    except _ControlLockBusy:
+        return _busy()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except (SequenceRefused, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"ok": True, "filename": filename}
 
 
 @app.post("/abort")
