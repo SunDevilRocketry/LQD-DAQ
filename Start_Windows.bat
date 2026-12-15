@@ -182,7 +182,7 @@ echo   https://labjack.com/pages/support?doc=/software-driver/installer-download
 echo or
 echo   https://support.labjack.com/docs/windows-setup-basic-driver-only
 echo.
-echo (Note: The DAQ will fall back to mock mode if the hardware driver is missing.)
+echo (Note: DAQ refuses to start w/o the LJM library. Must use --mock to run w/o hardware.)
 
 :create_data_dir
 REM --- Data directory ---

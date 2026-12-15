@@ -127,7 +127,7 @@ install() {
             python3 -m webbrowser "$DOWNLOAD_PAGE"
         fi
         echo ""
-        echo "(Note: The DAQ will fall back to mock mode if the library is not installed.)"
+        echo "(Note: DAQ refuses to start w/o the LJM library. Must use --mock to run w/o hardware.)"
     fi
 
     # --- Data directory ---
