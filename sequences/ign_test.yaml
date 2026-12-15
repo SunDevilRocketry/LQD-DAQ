@@ -1,0 +1,17 @@
+# sequences/fire.yaml: hot-fire timeline, [t_s, actuator_id, state] from
+# T=0 at /fire; 1 = energise. Step names are /sequence/step targets; a step
+# starts at its earliest action.
+# SDR Liquids 11/24 fire sheet. The purges and vents (fuel_purge, lox_purge,
+# fuel_vent, tank_depress) are normally open, so 0 = open and 1 = closed for
+# them; press valves, mains and igniter: 1 = on/open.
+post_record_seconds: 5.0
+steps:
+  - name: ignition_on
+    actions:
+      # Arm 0.1 s early so the igniter's RC on-delay has passed at the sheet's IGN ON.
+      - [3.90, "ignition_arm",  1]
+      - [4.00, "ignition_fire", 1]
+  - name: ignition_off
+    actions:
+      - [9.00, "ignition_fire", 0]
+      - [9.00, "ignition_arm",  0]

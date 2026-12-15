@@ -245,6 +245,68 @@ class TestAPI:
         assert "purge_open" in names
         assert "purge_final_close" in names
 
+    def test_sequence_list_and_select_fire_file(self, tmp_path):
+        seq_dir = tmp_path / "sequences"
+        seq_dir.mkdir()
+        (seq_dir / "fire.yaml").write_text(yaml.safe_dump({
+            "steps": [
+                {"name": "default_step", "actions": [[100.0, "lox_purge", 1]]}
+            ],
+        }))
+        (seq_dir / "alternate.yaml").write_text(yaml.safe_dump({
+            "name": "Alternate sequence",
+            "steps": [
+                {"name": "alternate_step", "actions": [[100.0, "fuel_purge", 1]]}
+            ],
+        }))
+        (seq_dir / "abort.yaml").write_text(yaml.safe_dump({
+            "steps": [[0.0, "lox_purge", 0]],
+        }))
+        (seq_dir / "unwired.yaml").write_text(yaml.safe_dump({
+            "steps": [
+                {"name": "unwired_step", "actions": [[0.0, "missing_actuator", 1]]}
+            ],
+        }))
+        (seq_dir / "broken.yaml").write_text("steps: [")
+        engine = make_engine(sequence_dir=str(seq_dir))
+        prev_engine, prev_logger = api_module._engine, api_module._logger
+        api_module.set_engine(engine)
+        client = TestClient(app)
+        try:
+            listed = client.get("/sequence/list")
+            assert listed.status_code == 200
+            assert listed.json()["sequences"] == [
+                {"filename": "alternate.yaml", "name": "Alternate sequence"},
+                {"filename": "fire.yaml", "name": "fire"},
+            ]
+            assert client.post(
+                "/sequence", json={"filename": "unwired"}
+            ).status_code == 409
+            assert client.post(
+                "/sequence", json={"filename": "broken"}
+            ).status_code == 409
+
+            selected = client.post(
+                "/sequence", json={"filename": "alternate.yaml"}
+            )
+            assert selected.status_code == 200
+            assert selected.json() == {"ok": True, "filename": "alternate.yaml"}
+            assert [
+                step["name"] for step in client.get("/sequence").json()["steps"]
+            ] == ["alternate_step"]
+
+            fired = client.post("/fire")
+            assert fired.status_code == 200
+            assert engine._sequence_active
+            assert engine._fire_sequence_file == "alternate.yaml"
+            assert client.post(
+                "/sequence", json={"filename": "fire.yaml"}
+            ).status_code == 409
+        finally:
+            if engine._sequence_active:
+                engine.stop_sequence()
+            api_module.set_engine(prev_engine, prev_logger)
+
     def test_sequence_time_backward_rejected_while_running(self, api_client):
         _ensure_idle(api_client)
         _start(api_client, "/fire")
