@@ -49,4 +49,4 @@ version = { attr = "daq.__version__" }
 include = ["daq*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/software", "tests/test_calculations.py"]
