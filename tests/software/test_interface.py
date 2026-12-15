@@ -456,21 +456,37 @@ class TestStreamRead:
         assert batch["backlog_ljm"] == [10]
         assert "AIN14" not in batch
 
-    def test_scan_times_are_spaced_at_the_actual_rate_ending_now(self, fake_ljm):
+    def test_scan_times_count_scans_from_the_stream_start(self, fake_ljm):
         fake_ljm.max_hz = 300
         device = LabJackT7(_pt_and_tc(), [], stream_hz=500)
         device._handle = _FakeLJM.HANDLE
         device.start_stream()                       # negotiates 250 Hz
-        fake_ljm.reads.append(([0.0] * 12, 0, 0))  # 4 scans x 3 channels
-
-        before = device.stream_time_s
-        times = device.stream_read()["scan_times"]
         after = device.stream_time_s
+        fake_ljm.reads.append(([0.0] * 12, 0, 0))  # 4 scans x 3 channels
+        fake_ljm.reads.append(([0.0] * 12, 0, 0))
 
-        assert len(times) == 4
+        first = device.stream_read()["scan_times"]
+        time.sleep(0.05)                            # a late read must not shift the stamps
+        second = device.stream_read()["scan_times"]
+
+        times = first + second
+        assert len(times) == 8
         for a, b in zip(times, times[1:]):
             assert b - a == pytest.approx(1 / 250)
-        assert before <= times[-1] <= after
+        assert 0 <= times[0] <= after
+
+    def test_scan_times_stay_monotonic_across_a_restart(self, fake_ljm):
+        device = LabJackT7(_pt_and_tc(), [], stream_hz=500)
+        device._handle = _FakeLJM.HANDLE
+        device.start_stream()
+        fake_ljm.reads.append(([0.0] * 12, 0, 0))
+        old = device.stream_read()["scan_times"]
+        time.sleep(0.05)
+        device.start_stream()                       # as after a reconnect
+        fake_ljm.reads.append(([0.0] * 12, 0, 0))
+        new = device.stream_read()["scan_times"]
+
+        assert new[0] > old[-1]
 
 
 class TestLifecycle:

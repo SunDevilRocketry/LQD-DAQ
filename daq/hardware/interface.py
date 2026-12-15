@@ -135,6 +135,8 @@ class LabJackT7(HardwareInterface):
         self._connected  = False
         self._streaming  = False
         self._stream_start: float = 0.0
+        self._scan_t0:      float = 0.0
+        self._scans_read:   int   = 0
         self._actual_hz: int = 0
 
         # Filled by _build_scan_list().
@@ -268,6 +270,8 @@ class LabJackT7(HardwareInterface):
         self._streaming   = True
         if not self._stream_start:   # once, so time_s runs on across reconnects
             self._stream_start = time.perf_counter()
+        self._scan_t0    = self.stream_time_s
+        self._scans_read = 0
         print(f"[T7] Stream started: requested {self._stream_hz} Hz, "
               f"actual {self._actual_hz} Hz, "
               f"{self._scans_per_read} scans/read")
@@ -309,7 +313,6 @@ class LabJackT7(HardwareInterface):
         ljm_bl = ret[2]
 
         n_scans = len(data) // self._n_channels
-        t_now   = time.perf_counter() - self._stream_start
 
         batch: dict[str, list[float]] = {tag: [] for tag in self._scan_tags}
         batch["scan_times"]    = []
@@ -318,11 +321,14 @@ class LabJackT7(HardwareInterface):
 
         for sc in range(n_scans):
             base = sc * self._n_channels
-            t_scan = t_now - (n_scans - 1 - sc) / self._actual_hz
+            # Scan count, not read time: read jitter can't make time_s step back.
+            t_scan = self._scan_t0 + (self._scans_read + sc) / self._actual_hz
             batch["scan_times"].append(t_scan)
 
             for i, tag in enumerate(self._scan_tags):
                 batch[tag].append(data[base + i])
+
+        self._scans_read += n_scans
 
         # LJM marks skipped samples -9999; keep the last good mean if all are.
         good = [v for v in batch.pop(_CJC_AIN) if v != -9999.0]
