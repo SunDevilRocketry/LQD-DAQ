@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Sun Devil Rocketry
 """
 daq/hardware/__init__.py
  
@@ -9,11 +11,13 @@ Falls back to MockLabJack transparently if LJM is unavailable.
 Usage:
     from daq.hardware import Device, USING_MOCK
 """
+
+from daq.hardware.base import HardwareInterface
  
 try:
-    from labjack import ljm as _ljm                         # Probe LJM driver availability
+    from labjack.ljm.ljm import _staticLib                  # Probe LJM driver availability; import * hides this name
 
-    if getattr(_ljm, "_staticLib", None) is None:
+    if _staticLib is None:
         raise ImportError("LJM native library not found")
 
     from daq.hardware.interface import LabJackT7 as Device
@@ -22,5 +26,5 @@ except ImportError:
     from daq.hardware.mock import MockLabJack as Device     # type: ignore[assignment]
     USING_MOCK = True
  
-__all__ = ["Device", "USING_MOCK"]
+__all__ = ["Device", "USING_MOCK", "HardwareInterface"]
  

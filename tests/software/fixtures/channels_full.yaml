@@ -1,0 +1,89 @@
+# tests/software/fixtures/channels_full.yaml
+#
+# Every channel active w/ a pin.
+# AIN pins are arbitrary.
+
+channels:
+  - id: pt0
+    type: pt_direct
+    unit: Pa
+    ain: AIN0
+    cal_ref: pt0
+  - id: pt1
+    type: pt_direct
+    unit: Pa
+    ain: AIN1
+    cal_ref: pt1
+  - id: pt2
+    type: pt_direct
+    unit: Pa
+    ain: AIN2
+    cal_ref: pt2
+
+  - id: dpt0
+    type: pt_differential
+    unit: Pa
+    ain: AIN10
+    cal_ref: dpt0
+    active: true
+
+  - id: dpt1
+    type: pt_differential
+    unit: Pa
+    ain: AIN11
+    cal_ref: dpt1
+    active: true
+
+  - id: tc0
+    type: tc_differential
+    unit: celsius
+    ain_pos: AIN4
+    ain_neg: AIN5
+    cal_ref: tc0
+    active: true
+
+  - id: lc0
+    type: lc_direct
+    unit: lbf
+    ain: AIN6
+    cal_ref: lc0
+    active: true
+  - id: lc1
+    type: lc_direct
+    unit: lbf
+    ain: AIN7
+    cal_ref: lc1
+    active: true
+
+  - id: ign_sense
+    type: voltage
+    unit: V
+    ain: AIN13
+    cal_ref: null
+
+  - id: pos_lox_main
+    type: photogate
+    unit: state
+    dio: FIO6
+    cal_ref: null
+    active: true
+  - id: pos_fuel_main
+    type: photogate
+    unit: state
+    dio: FIO7
+    cal_ref: null
+    active: true
+  - id: fuel_vent_sense
+    type: rb12_input
+    unit: state
+    dio: CIO2
+    cal_ref: null
+    active: true
+
+  # Left inactive on purpose for testing.
+  - id: pt7
+    type: pt_direct
+    unit: Pa
+    ain: AIN3
+    cal_ref: pt7
+    active: false

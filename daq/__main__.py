@@ -1,21 +1,13 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Sun Devil Rocketry
 """
 daq/__main__.py
 
-Run with:
-    python -m daq
-    python -m daq --config path/to/custom_config.yaml
-    python -m daq --mock          (force mock hardware regardless of LJM)
-    python -m daq --no-server     (engine only, no HTTP API)
+    python -m daq [--config FILE] [--mock] [--no-server]
 
-Startup sequence:
-    1. Parse CLI args and load config.yaml
-    2. Load LOX saturation density table
-    3. Instantiate Logger
-    4. Instantiate Engine (injects logger)
-    5. Register API engine reference
-    6. Start engine (connects to hardware, starts stream thread)
-    7. Start uvicorn (serves API; blocks until Ctrl-C)
-    8. On shutdown: stop engine, flush logger.
+Without LJM the service refuses to start unless --mock is given.
+Startup: config -> Engine (manifests, device) -> Logger -> API -> engine
+start -> uvicorn. Shutdown stops the engine, then the logger.
 """
 
 from __future__ import annotations
@@ -41,10 +33,15 @@ _DEFAULT_CONFIG = {
         "output_dir":   "data",
         "sequence_dir": "sequences",
         "cal_file":     "daq/calibration.json",
+        "channels":     "channels.yaml",
+        "actuators":    "actuators.yaml",
         "lox_table":    "daq/LOX_table_100_0-260_99R.csv",
     },
     "stream":  {"target_hz": 500},
-    "thresholds": {},  # Allows the parser to recognize and merge this section
+    "t7":      {"ip": "192.168.1.207"},
+    "thresholds": {},
+    "derived": {},
+    "labels": {},
 }
 
 
@@ -66,7 +63,7 @@ def _load_config(path: str) -> dict:
 
 
 def _resolve(path: str) -> str:
-    """Make a path absolute relative to the working directory."""
+    """Absolute path from the working directory."""
     return os.path.abspath(path)
 
 
@@ -95,19 +92,29 @@ def main() -> None:
     server  = cfg["server"]
 
     # -- 2. Hardware Mock Configuration ----------------------
+    # daq.hardware falls back to the mock without LJM; refuse that unless asked.
+    import daq.hardware as _hw
+    if _hw.USING_MOCK and not args.mock:
+        print("[MAIN] ERROR: LabJack LJM native library not found, so only "
+              "mock hardware is available. Install LJM to use the T7, or "
+              "pass --mock to run on simulated data.")
+        sys.exit(1)
+
     if args.mock:
-        # Override the hardware classes before other modules import them
-        import daq.hardware as _hw
+        # Before daq.engine imports Device.
         from daq.hardware.mock import MockLabJack
         _hw.Device     = MockLabJack
         _hw.USING_MOCK = True
         print("[MAIN] Forced mock hardware")
 
-    # Now safe to import Engine and API after hardware references are resolved
     from daq.engine import Engine
     from daq import api as api_module
 
-    # -- 3. LOX Saturation Table Initialization --------------
+    # -- 3. Initialize Engine (loads the cart manifests) -----
+    cal_path     = _resolve(paths["cal_file"])
+    sequence_dir = _resolve(paths["sequence_dir"])
+
+    # Without it, LOX mass flow is null.
     lox_table_path = _resolve(paths["lox_table"])
     if os.path.exists(lox_table_path):
         try:
@@ -115,48 +122,52 @@ def main() -> None:
             print(f"[MAIN] LOX table loaded: {n} points, {lo:.1f}–{hi:.1f} R")
         except Exception as exc:
             print(f"[MAIN] WARNING: LOX table load failed: {exc}")
-            print("[MAIN] lox_mdot and lox_below_sat will return None")
     else:
         print(f"[MAIN] WARNING: LOX table not found at {lox_table_path}")
-        print("[MAIN] lox_mdot and lox_below_sat will return None")
-    
-    # -- 4. Initialize CSV Logger ----------------------------
-    output_dir = _resolve(paths["output_dir"])
-    logger = Logger(output_dir=output_dir)
-    logger.open()
-    print(f"[MAIN] Logger ready -> {output_dir}")
-
-    # -- 5. Initialize Engine --------------------------------
-    cal_path     = _resolve(paths["cal_file"])
-    sequence_dir = _resolve(paths["sequence_dir"])
 
     engine = Engine(
         cal_path=cal_path,
         sequence_dir=sequence_dir,
-        logger=logger,
-        thresholds=cfg.get("thresholds"),  # Ingest thresholds from custom_config.yaml / config.yaml
+        thresholds=cfg.get("thresholds"),
+        derived=cfg.get("derived"),
+        labels=cfg.get("labels"),
+        channels_path=_resolve(paths["channels"]),
+        actuators_path=_resolve(paths["actuators"]),
+        stream_hz=int(cfg["stream"]["target_hz"]),
+        t7_ip=cfg["t7"]["ip"],
+        # Mock only: placeholder step counts so sequences run without hardware.
+        mock_stepper_defaults=_hw.USING_MOCK,
     )
+    print(f"[MAIN] Manifest: {len(engine.channel_specs)} channels, "
+          f"{len(engine.actuator_specs)} actuators")
 
-    # -- 6. Bind API References ------------------------------
+    # -- 4. Initialize CSV Logger ----------------------------
+    output_dir = _resolve(paths["output_dir"])
+    logger = Logger(output_dir=output_dir, channels=engine.channel_specs)
+    logger.open()
+    engine.set_logger(logger)
+    print(f"[MAIN] Logger ready -> {output_dir}")
+
+    # -- 5. Bind API References ------------------------------
     api_module.set_engine(engine, logger)
 
-    # -- 7. Signal Interruption Handlers ---------------------
+    # -- 6. Signal Interruption Handlers ---------------------
     _shutdown_requested = [False]
 
     def _shutdown(sig, frame):
         if _shutdown_requested[0]:
-            sys.exit(1)         # Force termination on consecutive signals
+            sys.exit(1)         # second signal: exit now
         _shutdown_requested[0] = True
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT,  _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    # -- 8. Launch Engine Acquisition ------------------------
+    # -- 7. Launch Engine Acquisition ------------------------
     engine.start()
     print(f"[MAIN] Engine running (mock={api_module._engine.snapshot.using_mock})")
 
-    # -- 9. Run HTTP API Server or Headless Loop -------------
+    # -- 8. Run HTTP API Server or Headless Loop -------------
     try:
         if args.no_server:
             print("[MAIN] Running headless (no HTTP server). Ctrl+C to stop.")
@@ -164,11 +175,12 @@ def main() -> None:
                 time.sleep(1.0)
                 snap = engine.snapshot
                 if snap.streaming:
-                    pc  = f"{snap.PC:.1f} psi"  if snap.PC  is not None else "-"
-                    pot = f"{snap.POT:.1f} psi" if snap.POT is not None else "-"
-                    toi = f"{snap.TOI:.1f} C"   if snap.TOI is not None else "-"
-                    print(f"  PC={pc}  POT={pot}  TOI={toi}  "
-                          f"seq={snap.sequence_active}")
+                    readings = " ".join(
+                        f"{cid}="
+                        + (f"{r.value:.1f}{r.unit}" if r.value is not None else "-")
+                        for cid, r in (snap.channels or {}).items()
+                    )
+                    print(f"  {readings}  seq={snap.sequence_active}")
         else:
             print(f"[MAIN] API server at http://{server['host']}:{server['port']}")
             print("[MAIN] Press Ctrl+C to stop.")
@@ -177,6 +189,8 @@ def main() -> None:
                 host=server["host"],
                 port=server["port"],
                 log_level=server["log_level"],
+                # Open dashboard SSE streams never close on their own; without this Ctrl+C hangs.
+                timeout_graceful_shutdown=2,
             )
     except KeyboardInterrupt:
         print("\n[MAIN] Interrupted - exiting…")

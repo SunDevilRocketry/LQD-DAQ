@@ -1,19 +1,10 @@
 """
 tests/hardware_live/test_hardware_live.py
 
-Hardware-in-the-loop (HIL) sanity checks against a real, physically
-connected LabJack T7. Requires:
-  - The labjack-ljm native driver installed on this machine.
-  - A LabJack T7 plugged in over USB (or reachable over Ethernet/WiFi).
-
-These are are not run by `run.sh --test` / `run.bat --test` by default.
-
-Run this file directly, on the bench, with the hardware attached:
-
-    python -m pytest tests/hardware_live/ -v
-
-If no physical device is present, every test here will fail fast with a
-device/connection error.
+Bench checks against a real T7 with LJM, using the repo's manifests. Not in
+CI; run with `Start_Linux.sh --test-live` or
+`python -m pytest tests/hardware_live/ -v`. Tests that need an unwired pin
+skip and say which.
 """
 
 import os
@@ -25,12 +16,26 @@ sys.path.insert(
 
 import pytest
 
+from daq.__main__ import _load_config
+from daq.engine import DEFAULT_ACTUATORS_PATH, DEFAULT_CHANNELS_PATH
 from daq.hardware.interface import LabJackT7
+from daq.manifest import BINARY_DIO, load_actuators, load_channels
+
+
+@pytest.fixture(scope="module")
+def channels():
+    return load_channels(DEFAULT_CHANNELS_PATH)
+
+
+@pytest.fixture(scope="module")
+def actuators():
+    return load_actuators(DEFAULT_ACTUATORS_PATH)
 
 
 @pytest.fixture
-def device():
-    dev = LabJackT7()
+def device(channels, actuators):
+    config = os.path.join(os.path.dirname(__file__), "..", "..", "config.yaml")
+    dev = LabJackT7(channels, actuators, ip=_load_config(config)["t7"]["ip"])
     dev.open()
     try:
         yield dev
@@ -48,19 +53,36 @@ class TestPhysicalConnection:
 
     def test_physical_stream(self, device):
         """Verify real 500 Hz streaming pulls at least one non-empty batch."""
+        tags = device.sensor_tags
+        if not tags:
+            pytest.skip(
+                "No channel in channels.yaml has an AIN assigned yet - "
+                "nothing to stream"
+            )
+
         device.start_stream()
         try:
             batch = device.stream_read()
-            assert "POT" in batch
-            assert len(batch["POT"]) > 0
+            for tag in tags:
+                assert tag in batch, f"{tag} missing from batch"
+                assert len(batch[tag]) > 0, f"{tag} batch is empty"
         finally:
             device.stop_stream()
 
-    def test_physical_actuator_round_trip(self, device):
-        """Write then read back a single actuator on real hardware, then
-        immediately return it to the safe (closed) state."""
+    def test_physical_actuator_round_trip(self, device, actuators):
+        """
+        Energise then de-energise the binary_dio actuator named in
+        LQD_LIVE_ACTUATOR; skipped if unset.
+        """
+        name = os.environ.get("LQD_LIVE_ACTUATOR")
+        if not name:
+            pytest.skip("Set LQD_LIVE_ACTUATOR=<id> to energise that actuator")
+        spec = next((s for s in actuators if s.id == name), None)
+        if spec is None or spec.type != BINARY_DIO or not spec.is_wired:
+            pytest.fail(f"'{name}' is not a wired binary_dio actuator")
+
         try:
-            device.write_actuator("LOx Vent", 1)
-            assert device.read_actuator("LOx Vent") == 1
+            device.write_actuator(name, 1)
+            assert device.read_actuator(name) == 1
         finally:
-            device.write_actuator("LOx Vent", 0)
+            device.write_actuator(name, 0)

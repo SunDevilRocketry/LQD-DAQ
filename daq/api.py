@@ -1,53 +1,109 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Sun Devil Rocketry
 """
 daq/api.py
 
-FastAPI microservice for the Liquids DAQ system.
+HTTP API over the Engine (FastAPI).
 
-Exposes the Engine state and control interfaces over HTTP to decouple the 
-GUI process (SR 3.4.1) and support concurrent client connections (SR 3.3.1).
+  GET  /status            health, sequence state, unwired actuators
+  GET  /stream            SSE: manifest on connect, then system-state per batch
+  GET  /snapshot          latest values (500 if stale)
+  GET  /actuators         actuator states
+  GET  /events            event log
+  GET  /logger            recording status
+  GET  /sequence          fire.yaml phases
+  POST /actuator          manual command (pauses fire; 409 during abort)
+  POST /actuator/nudge    move a main a few steps, state unchanged (re-zero)
+  POST /deenergize        halt any sequence, de-energise everything
+  POST /fire              fire.yaml from T=0
+  POST /abort             abort.yaml, or all-off if it can't run
+  POST /sequence/start    resume fire; on_mismatch: refuse / keep / converge
+  POST /sequence/stop     pause fire, or reset its timer when idle
+  POST /sequence/time     seek the fire clock (forward-only while running)
+  POST /sequence/step     seek to a named step
+  POST /tare              tare load cells
+  POST /calibration       set a slope/intercept in memory
+  POST /calibration/save  write calibration.json
+  POST /log/start         start a CSV recording
+  POST /log/stop          stop it
 
-Client Polling Guideline (SR 3.3.2):
-  To minimize network overhead, clients should poll on a closed-loop schedule 
-  (send request, wait for response, sleep before the next request).
-
-Endpoints:
-  GET  /status          - connection and system health
-  GET  /snapshot        - latest engineering values (all sensors + derived)
-  GET  /actuators       - current actuator states
-  GET  /events          - recent event log (SR 3.5 debug console)
-  GET  /logger          - logger status and current file path
-  POST /actuator        - send a single manual actuator command
-  POST /safe            - all safe (de-energise everything)
-  POST /fire            - start the fire autosequence
-  POST /abort           - abort any running sequence
-  POST /tare            - tare load cells
-  POST /reset_impulse   - zero impulse accumulators
-  POST /calibration     - update a sensor calibration coefficient
-  POST /log/start       - start manual CSV recording
-  POST /log/stop        - stop manual CSV recording
-
-All endpoints return JSON. Errors return {"error": "description"}.
+Errors are FastAPI's {"detail": ...}. /actuator, /fire and /sequence/*
+return 423 {"detail": "busy"} if the control lock is busy; /deenergize and
+/abort never take it.
 """
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
-from typing import Optional, Any
+from contextlib import contextmanager
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-# Engine and Logger instances injected at application startup.
+from daq.engine import ResumeMismatch, SequenceRefused
+from daq.broadcast import (
+    SSE_KEEPALIVE,
+    Broadcaster,
+    format_sse,
+    manifest_message,
+    system_state_message,
+)
+from daq import __version__
+
+# Seconds of /stream silence before a keep-alive comment.
+_KEEPALIVE_INTERVAL_S = 5.0
+
+# Set by set_engine() at startup.
 _engine = None
 _logger = None
 
+_broadcaster = Broadcaster()
+
+
+# Serialises control routes. Always taken before Engine._lock (lock order).
+_control_lock = threading.Lock()
+
+
+class _ControlLockBusy(Exception):
+    """Non-blocking acquire of _control_lock failed (-> 423)."""
+
+
+@contextmanager
+def _control_guard():
+    """Hold _control_lock; raises _ControlLockBusy if it's taken."""
+    if not _control_lock.acquire(blocking=False):
+        raise _ControlLockBusy()
+    try:
+        yield
+    finally:
+        _control_lock.release()
+
+
+def _busy() -> JSONResponse:
+    """423 for a busy control lock."""
+    return JSONResponse(status_code=423, content={"detail": "busy"})
+
 
 def set_engine(engine, logger=None) -> None:
-    """Injects runtime engine and logger instances at startup."""
+    """Inject the engine and logger, and feed /stream from engine updates."""
     global _engine, _logger
     _engine = engine
     _logger = logger
+
+    if engine is not None:
+        engine.set_state_listener(lambda: _publish_state(engine))
+
+
+def _publish_state(engine) -> None:
+    """Publish one state frame; skipped with no clients (runs on the stream thread)."""
+    if _broadcaster.client_count == 0:
+        return
+    _broadcaster.publish(system_state_message(engine))
 
 
 # --------------------------------------------------------
@@ -57,11 +113,10 @@ def set_engine(engine, logger=None) -> None:
 app = FastAPI(
     title="Liquids DAQ API",
     description="Ground controller data acquisition and sequencing service",
-    version="1.0.0",
+    version=str(__version__),
 )
 
-# CORS middleware for local network communication
-# Restrict this if the system is ever exposed beyond the test-stand LAN.
+# Open CORS: test-stand LAN only.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -76,13 +131,17 @@ app.add_middleware(
 
 class ActuatorCommand(BaseModel):
     name:  str
-    state: int   # 1 = Open, 0 = Closed
+    state: int   # 1 = energise, 0 = de-energise
+
+
+class NudgeCommand(BaseModel):
+    name: str
+    direction: Literal["open", "close"]
+    steps: int = 5
 
 
 class CalibrationUpdate(BaseModel):
-    """
-    slope/intercept remain in the psi calibration domain (psi/V, psi)
-    """
+    """slope/intercept in the psi or lbf domain (psi/V, lbf/V)."""
     tag:       str
     slope:     float
     intercept: float
@@ -90,6 +149,18 @@ class CalibrationUpdate(BaseModel):
 
 class LogStartRequest(BaseModel):
     prefix: str = "manual_log"
+
+
+class SequenceStartRequest(BaseModel):
+    on_mismatch: Literal["refuse", "keep", "converge"] = "refuse"
+
+
+class SequenceTimeRequest(BaseModel):
+    seconds: float
+
+
+class SequenceStepRequest(BaseModel):
+    name: str
 
 
 # --------------------------------------------------------
@@ -103,7 +174,7 @@ def _require_engine():
 
 
 def _snap_to_dict(snap) -> dict[str, Any]:
-    """Convert an EngineState snapshot to a JSON-serializable dictionary."""
+    """EngineState -> dict for JSON."""
     result: dict[str, Any] = {}
     for slot in snap.__slots__:
         result[slot] = getattr(snap, slot, None)
@@ -111,11 +182,7 @@ def _snap_to_dict(snap) -> dict[str, Any]:
 
 
 def _data_age_s(eng) -> Optional[float]:
-    """
-    Rounded seconds since the last processed batch, or None if infinite
-    (no data has ever been received). JSON has no infinity literal, so
-    None is the wire representation of "never received data".
-    """
+    """Data age in s, or None if no batch yet (JSON has no infinity)."""
     age = eng.data_age_seconds
     return None if age == float("inf") else round(age, 3)
 
@@ -125,41 +192,65 @@ def _data_age_s(eng) -> Optional[float]:
 
 @app.get("/status")
 def get_status():
-    """Returns system connectivity, active sequence status, and server time."""
+    """Health and sequence state. Lags a transition by up to one batch."""
     eng = _require_engine()
     snap = eng.snapshot
     return {
-        "ok":              snap.streaming,
-        "using_mock":      snap.using_mock,
-        "stream_hz":       snap.stream_hz,
-        "sequence_active": snap.sequence_active,
-        "sequence_name":   snap.sequence_name,
-        "stale":           eng.is_data_stale,
-        "data_age_s":      _data_age_s(eng),
-        "server_time":     time.time(),
+        "ok":                 snap.streaming,
+        "using_mock":         snap.using_mock,
+        "stream_hz":          snap.stream_hz,
+        "backlog":            snap.backlog,
+        "sequence_active":    snap.sequence_active,
+        "sequence_name":      snap.sequence_name or None,
+        "sequence_step":      snap.sequence_step,
+        "sequence_state":     snap.sequence_state,
+        "unwired_actuators":  eng.unwired_actuators,
+        "stale":              eng.is_data_stale,
+        "data_age_s":         _data_age_s(eng),
+        "server_time":        time.time(),
     }
+
+
+@app.get("/stream")
+async def get_stream():
+    """
+    SSE: manifest + one state frame on connect, then a frame per batch
+    (~20 Hz on the T7, 10 Hz mock), keep-alive comments when idle.
+    """
+    eng = _require_engine()
+
+    async def event_source():
+        queue = _broadcaster.register()
+        try:
+            yield format_sse(manifest_message(eng))
+            yield format_sse(system_state_message(eng))
+            while True:
+                try:
+                    message = await asyncio.wait_for(
+                        queue.get(), timeout=_KEEPALIVE_INTERVAL_S
+                    )
+                except asyncio.TimeoutError:
+                    yield SSE_KEEPALIVE
+                    continue
+                yield format_sse(message)
+        finally:
+            _broadcaster.unregister(queue)
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/snapshot")
 def get_snapshot():
     """
-    Latest processed sensor snapshot.
-
-    Returns all pressure, temperature, load cell, and derived values.
-    Pressures (POT, PFT, POI, PFI, PFO, PC, PNS, PNP) are in Pa
-    Replace with the most recent data available - always represents
-    the last completed 500 Hz batch.
-
-    Recommended polling pattern (SR 3.3.2):
-        t0 = now(); GET /snapshot; sleep(max(0, 1/display_hz - (now()-t0)))
+    Latest snapshot, channels keyed by manifest id in manifest units.
 
     Raises:
-        500: If the underlying data is older than the staleness threshold
-             e.g. hardware disconnected and a reconnect is in progress.
-
-	     Prevents a dashboard from displaying frozen readings as if 
-	     they were live. Poll /status first if you want to distinguish
-             "stale" from "engine not initialised" ahead of time.
+        500: Data is stale (e.g. reconnecting), so frozen values never
+             look live.
     """
     eng = _require_engine()
     if eng.is_data_stale:
@@ -178,19 +269,14 @@ def get_snapshot():
 
 @app.get("/actuators")
 def get_actuators():
-    """Returns the current logical states of all system actuators. (1=open, 0=closed)."""
+    """{id: {"state": 1|0, "moving": bool}}; moving is stepper-only."""
     eng = _require_engine()
     return eng.snapshot.actuators or {}
 
 
 @app.get("/events")
 def get_events(last_n: int = 100):
-    """
-    Recent event log entries for the debug console (SR 3.5).
-
-    Args:
-        last_n: Maximum number of entries to return (default 100, max 500).
-    """
+    """Last `last_n` event log entries (1-500, SR 3.5)."""
     eng = _require_engine()
     events = eng.event_log
     clamped_n = max(1, min(last_n, 500))
@@ -199,15 +285,28 @@ def get_events(last_n: int = 100):
 
 @app.get("/logger")
 def get_logger_status():
-    """Returns current logger activity, active filepath, and write metrics."""
+    """Recording flag, file path, row counts, buffer depth, last disk error."""
     if _logger is None:
-        return {"recording": False, "path": None, "rows_written": 0, "buffer_depth": 0}
+        return {"recording": False, "path": None, "rows_written": 0,
+                "rows_dropped": 0, "buffer_depth": 0, "error": None}
     return {
         "recording":    _logger.is_recording,
         "path":         _logger.current_path,
         "rows_written": _logger.rows_written,
+        "rows_dropped": _logger.rows_dropped,
         "buffer_depth": _logger.buffer_depth,
+        "error":        _logger.last_error,
     }
+
+
+@app.get("/sequence")
+def get_sequence():
+    """fire.yaml phases (409 if it can't be parsed)."""
+    eng = _require_engine()
+    try:
+        return {"steps": eng.dump_fire_sequence()}
+    except SequenceRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 # --------------------------------------------------------
@@ -217,18 +316,18 @@ def get_logger_status():
 @app.post("/actuator")
 def post_actuator(cmd: ActuatorCommand):
     """
-    Commands a single actuator state if no autosequence is active.
-
-    Blocked while a sequence is active (returns 409 Conflict).
-    The GUI should reflect the blocked state immediately per SR 3.2.4.
-
-    Body: {"name": "LOx Main", "state": 1}
+    Body {"name": id, "state": 0|1}. Pauses fire before the command; 409
+    during another sequence, if unwired, or if a stepper is moving; 422
+    unknown id; 423 if the control lock is busy.
     """
     eng = _require_engine()
     if cmd.state not in (0, 1):
         raise HTTPException(status_code=422, detail="state must be 0 or 1")
     try:
-        eng.write_actuator(cmd.name, cmd.state)
+        with _control_guard():
+            eng.write_actuator(cmd.name, cmd.state)
+    except _ControlLockBusy:
+        return _busy()
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except KeyError as exc:
@@ -236,73 +335,165 @@ def post_actuator(cmd: ActuatorCommand):
     return {"ok": True, "name": cmd.name, "state": cmd.state}
 
 
-@app.post("/safe")
-def post_safe():
-    """Immediately aborts active sequences and de-energizes all hardware outputs."""
+@app.post("/actuator/nudge")
+def post_actuator_nudge(cmd: NudgeCommand):
+    """
+    Body {"name": main id, "direction": "open"|"close", "steps": 1-50}: move a
+    main a few steps without changing its open/closed state (re-zero on the
+    photogate). 409 mid-sequence, moving or not a wired main; 422 bad input;
+    423 if the control lock is busy.
+    """
     eng = _require_engine()
-    eng.all_safe()
+    try:
+        with _control_guard():
+            eng.nudge_main(cmd.name, cmd.direction, cmd.steps)
+    except _ControlLockBusy:
+        return _busy()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=422, detail=f"Unknown actuator: {exc}")
+    return {"ok": True, "name": cmd.name, "direction": cmd.direction, "steps": cmd.steps}
+
+
+@app.post("/deenergize")
+def post_deenergize():
+    """Halt any sequence and de-energise every output. Never waits for the lock."""
+    _require_engine().deenergize()
     return {"ok": True}
 
 
 @app.post("/fire")
 def post_fire():
     """
-    Triggers the fire autosequence if the system is idle.
-    Returns 409 if a sequence is already running.
+    Start fire.yaml. 409 if a sequence is running or fire.yaml is refused,
+    423 if the control lock is busy.
     """
     eng = _require_engine()
-    snap = eng.snapshot
-    if snap.sequence_active:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Sequence '{snap.sequence_name}' already running"
-        )
-    eng.fire()
+    try:
+        with _control_guard():
+            eng.fire()
+    except _ControlLockBusy:
+        return _busy()
+    except (SequenceRefused, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     return {"ok": True, "sequence": "fire"}
 
 
 @app.post("/abort")
 def post_abort():
-    """Aborts active sequences and triggers the safe shutdown sequence."""
-    eng = _require_engine()
-    eng.abort()
+    """
+    abort.yaml, or all-off if it can't run; /events says which. Always 200.
+    Never waits for the control lock.
+    """
+    _require_engine().abort()
     return {"ok": True}
+
+
+@app.post("/sequence/start")
+def post_sequence_start(req: Optional[SequenceStartRequest] = None):
+    """
+    Resume fire from its position. Body {"on_mismatch": "refuse" | "keep" |
+    "converge"} (default refuse): if an actuator differs from what the fire
+    applied, refuse gives 409 with a "differences" list. Also 409 after an
+    abort (use /fire); 423 if busy.
+    """
+    eng = _require_engine()
+    mode = req.on_mismatch if req else "refuse"
+    try:
+        with _control_guard():
+            return eng.start_sequence(on_mismatch=mode)
+    except _ControlLockBusy:
+        return _busy()
+    except ResumeMismatch as exc:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc), "differences": exc.differences},
+        )
+    except (SequenceRefused, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/sequence/stop")
+def post_sequence_stop():
+    """
+    Pause fire: igniter off, other outputs and recording kept. 423 if busy.
+    
+    Note: Resets timer if idle.
+    """
+    eng = _require_engine()
+    try:
+        with _control_guard():
+            return eng.stop_sequence()
+    except _ControlLockBusy:
+        return _busy()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/sequence/time")
+def post_sequence_time(req: SequenceTimeRequest):
+    """
+    Seek the fire clock. Stopped: no hardware effect. Running: forward only
+    (skipped actions fire; 409 backward). 423 if busy.
+    """
+    eng = _require_engine()
+    try:
+        with _control_guard():
+            return eng.set_sequence_time(req.seconds)
+    except _ControlLockBusy:
+        return _busy()
+    except (SequenceRefused, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/sequence/step")
+def post_sequence_step(req: SequenceStepRequest):
+    """/sequence/time to a named step's start. 422 unknown step, 423 if busy."""
+    eng = _require_engine()
+    try:
+        with _control_guard():
+            return eng.jump_to_step(req.name)
+    except _ControlLockBusy:
+        return _busy()
+    except (SequenceRefused, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=422, detail=f"Unknown step: {exc}")
 
 
 @app.post("/tare")
 def post_tare():
-    """Captures load cell baseline readings as tare offsets."""
+    """Tare load cells on their last batch's mean; 409 during a fire."""
     eng = _require_engine()
-    eng.tare()
-    return {"ok": True}
-
-
-@app.post("/reset_impulse")
-def post_reset_impulse():
-    """Resets the total impulse accumulators."""
-    eng = _require_engine()
-    eng.reset_impulse()
+    try:
+        eng.tare()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     return {"ok": True}
 
 
 @app.post("/calibration")
 def post_calibration(update: CalibrationUpdate):
     """
-    Update a sensor calibration coefficient at runtime.
-
-    Changes take effect on the next processed scan batch.
-    Does not persist to calibration.json - call /calibration/save for that.
-
-    Body: {"tag": "PC", "slope": 128.0, "intercept": -62.8}
+    Set a slope/intercept from the next batch on (/calibration/save persists
+    it). 422 for a tag that isn't a calibrated channel.
     """
     eng = _require_engine()
-    eng.update_calibration(update.tag, update.slope, update.intercept)
+    try:
+        eng.update_calibration(update.tag, update.slope, update.intercept)
+    except KeyError:
+        raise HTTPException(
+            status_code=422, detail=f"Unknown calibration tag: {update.tag}"
+        )
     return {"ok": True, "tag": update.tag}
 
 
 @app.post("/calibration/save")
 def post_calibration_save():
-    """Saves current active calibrations to calibration.json."""
+    """Update calibration.json's PT/LC entries. 501 without a path."""
     eng = _require_engine()
     try:
         eng.save_calibration()
@@ -316,10 +507,7 @@ def post_calibration_save():
 
 @app.post("/log/start")
 def post_log_start(req: LogStartRequest):
-    """
-    Starts a manual CSV logging session if the logger is idle.
-    Returns 409 if a recording is already active.
-    """
+    """Start a CSV recording; 409 if one is running, 422 for a bad prefix."""
     if _logger is None:
         raise HTTPException(status_code=503, detail="Logger not configured")
     if _logger.is_recording:
@@ -327,13 +515,16 @@ def post_log_start(req: LogStartRequest):
             status_code=409,
             detail=f"Already recording: {_logger.current_path}"
         )
-    path = _logger.start_recording(prefix=req.prefix)
+    try:
+        path = _logger.start_recording(prefix=req.prefix)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     return {"ok": True, "path": path}
 
 
 @app.post("/log/stop")
 def post_log_stop():
-    """Stops the active manual CSV logging session and flushes the buffer."""
+    """Stop and flush the recording."""
     if _logger is None:
         raise HTTPException(status_code=503, detail="Logger not configured")
     if not _logger.is_recording:

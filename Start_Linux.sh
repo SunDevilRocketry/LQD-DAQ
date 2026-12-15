@@ -31,7 +31,7 @@ install() {
 
     if [ -z "$PYEXE" ]; then
         echo "ERROR: no Python interpreter found (tried 'python3' and 'python')."
-        echo "Install Python 3.10+ and re-run."
+        echo "Install Python 3.11+ and re-run."
         exit 1
     fi
 
@@ -127,7 +127,7 @@ install() {
             python3 -m webbrowser "$DOWNLOAD_PAGE"
         fi
         echo ""
-        echo "(Note: The DAQ will fall back to mock mode if the library is not installed.)"
+        echo "(Note: DAQ refuses to start w/o the LJM library. Must use --mock to run w/o hardware.)"
     fi
 
     # --- Data directory ---
@@ -160,6 +160,10 @@ else
     echo "ERROR: no Python interpreter found (tried 'python3' and 'python')."
     echo "Delete the .venv folder and re-run this script."
     exit 1
+fi
+
+if [ "$1" = "--test" ] || [ "$1" = "--test-live" ]; then
+    pip install -r requirements-dev.txt -q
 fi
 
 if [ "$1" = "--test" ]; then

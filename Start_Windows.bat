@@ -41,7 +41,7 @@ if not defined PYEXE (
 )
 if not defined PYEXE (
     echo ERROR: no Python interpreter found ^(tried 'python' and 'py'^).
-    echo Install Python 3.10+ from https://www.python.org/downloads/ and re-run.
+    echo Install Python 3.11+ from https://www.python.org/downloads/ and re-run.
     pause
     exit /b 1
 )
@@ -54,11 +54,13 @@ echo === Liquids DAQ ===
 exit /b %errorlevel%
 
 :run_tests
+pip install -r requirements-dev.txt -q
 echo === Running test suite (mock hardware, no LabJack required) ===
 %PYEXE% -m pytest tests/software tests/test_calculations.py -v
 exit /b %errorlevel%
 
 :run_tests_live
+pip install -r requirements-dev.txt -q
 echo === Running live-hardware test suite (LabJack T7 must be attached) ===
 %PYEXE% -m pytest tests/hardware_live -v
 exit /b %errorlevel%
@@ -79,7 +81,7 @@ if not defined PYEXE (
 )
 if not defined PYEXE (
     echo ERROR: no Python interpreter found ^(tried 'python' and 'py -3'^).
-    echo Install Python 3.10+ from https://www.python.org/downloads/
+    echo Install Python 3.11+ from https://www.python.org/downloads/
     echo and make sure to check "Add python.exe to PATH" during setup.
     exit /b 1
 )
@@ -180,7 +182,7 @@ echo   https://labjack.com/pages/support?doc=/software-driver/installer-download
 echo or
 echo   https://support.labjack.com/docs/windows-setup-basic-driver-only
 echo.
-echo (Note: The DAQ will fall back to mock mode if the hardware driver is missing.)
+echo (Note: DAQ refuses to start w/o the LJM library. Must use --mock to run w/o hardware.)
 
 :create_data_dir
 REM --- Data directory ---
