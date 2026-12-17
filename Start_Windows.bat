@@ -56,7 +56,7 @@ exit /b %errorlevel%
 :run_tests
 pip install -r requirements-dev.txt -q
 echo === Running test suite (mock hardware, no LabJack required) ===
-%PYEXE% -m pytest tests/software tests/test_calculations.py -v
+%PYEXE% -m pytest tests/software tests/spec tests/test_calculations.py -v
 exit /b %errorlevel%
 
 :run_tests_live
