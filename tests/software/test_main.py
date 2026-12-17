@@ -138,13 +138,12 @@ class TestHeadlessStartup:
         out = capsys.readouterr().out
         assert "pt0=" in out and "seq=False" in out
         assert "Clean shutdown complete" in out
-        assert not engine._device.is_connected
-        assert not logger._running
+        assert not engine.snapshot.streaming
+        assert not logger.is_recording
 
     def test_loads_the_lox_table(self, startup, monkeypatch):
         _headless_for_one_reading(monkeypatch)
         startup("--mock", "--no-server")
-        assert calculations._lox_T_rankine
         assert calculations.lox_density_from_celsius(-183.0) is not None
 
     def test_missing_lox_table_warns_and_still_runs(self, startup, monkeypatch, capsys):
@@ -153,7 +152,7 @@ class TestHeadlessStartup:
         out = capsys.readouterr().out
         assert "LOX table not found" in out
         assert "Clean shutdown complete" in out
-        assert calculations._lox_T_rankine == []
+        assert calculations.lox_density_from_celsius(-183.0) is None
 
     def test_mock_fills_placeholder_step_counts(self, startup, monkeypatch):
         _headless_for_one_reading(monkeypatch)
@@ -176,5 +175,5 @@ class TestServerStartup:
             "host": "127.0.0.1", "port": 9123, "log_level": "warning",
             "timeout_graceful_shutdown": 2,
         })]
-        assert not engine._device.is_connected
-        assert not logger._running
+        assert not engine.snapshot.streaming
+        assert not logger.is_recording

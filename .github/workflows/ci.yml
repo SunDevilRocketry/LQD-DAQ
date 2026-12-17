@@ -1,6 +1,6 @@
 name: CI
 
-# Mock-hardware tests (tests/software/ + test_calculations.py) on every push
+# Mock-hardware tests (tests/software/, tests/spec/ + test_calculations.py) on every push
 # and pull request. tests/hardware_live/ needs a T7 and is excluded.
 #
 # Three kinds of job run in parallel:
@@ -10,9 +10,9 @@ name: CI
 
 on:
   push:
-    branches: [main, legacy_cart]
+    branches: [main]
   pull_request:
-    branches: [main, legacy_cart]
+    branches: [main]
   workflow_dispatch:   # lets you trigger a run manually from the Actions tab
 
 permissions:
@@ -56,7 +56,7 @@ jobs:
           cache: "pip"
           cache-dependency-path: pyproject.toml
       - run: pip install -e .[test]
-      - run: python -m pytest tests/software tests/test_calculations.py -q --durations=10
+      - run: python -m pytest tests/software tests/spec tests/test_calculations.py -q --durations=10
 
   flakes:
     # Timing flakes come from a loaded runner, not the Python version, so one

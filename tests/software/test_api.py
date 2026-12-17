@@ -6,7 +6,6 @@ import time
 import types
 
 import pytest
-import yaml
 from fastapi.testclient import TestClient
 
 import daq.api as api_module
@@ -82,15 +81,6 @@ class TestAPI:
             api_module.set_engine(prev_engine, prev_logger)
         assert sorted(data["unwired_actuators"]) == ["fuel_main", "lox_main"]
 
-    def test_nudge_moves_a_main_and_rejects_bad_requests(self, api_client):
-        r = api_client.post("/actuator/nudge", json={"name": "fuel_main", "direction": "close", "steps": 5})
-        assert r.status_code == 200 and r.json()["steps"] == 5
-        assert api_client.get("/actuators").json()["fuel_main"]["state"] == 0
-        assert api_client.post("/actuator/nudge", json={"name": "fuel_main", "direction": "left"}).status_code == 422
-        assert api_client.post("/actuator/nudge", json={"name": "fuel_main", "direction": "open", "steps": 0}).status_code == 422
-        assert api_client.post("/actuator/nudge", json={"name": "fuel_purge", "direction": "open"}).status_code == 409
-        assert api_client.post("/actuator/nudge", json={"name": "nope", "direction": "open"}).status_code == 422
-
     def test_snapshot_channels_are_manifest_keyed(self, api_client):
         r = api_client.get("/snapshot")
         assert r.status_code == 200
@@ -98,12 +88,6 @@ class TestAPI:
         assert "pt0" in channels
         assert channels["pt0"]["value"] is not None
         assert channels["pt0"]["unit"] == "Pa"
-
-    def test_snapshot_reports_inactive_channels_as_null(self, api_client):
-        """Inactive channels stay in the set, with no value."""
-        channels = api_client.get("/snapshot").json()["channels"]
-        assert "pt7" in channels
-        assert channels["pt7"]["value"] is None
 
     def test_snapshot_carries_derived_values(self, api_client):
         derived = api_client.get("/snapshot").json()["derived"]
@@ -120,95 +104,10 @@ class TestAPI:
         assert data["lox_main"]["state"] in (0, 1)
         assert isinstance(data["lox_main"]["moving"], bool)
 
-    def test_events_endpoint(self, api_client):
-        r = api_client.get("/events")
-        assert r.status_code == 200
-        data = r.json()
-        assert "events" in data
-        assert isinstance(data["events"], list)
-
-    def test_logger_status_endpoint(self, api_client):
-        r = api_client.get("/logger")
-        assert r.status_code == 200
-        data = r.json()
-        for key in ("recording", "rows_written", "rows_dropped", "error"):
-            assert key in data
-
-    def test_actuator_command(self, api_client):
-        r = api_client.post("/actuator", json={"name": "fuel_vent", "state": 1})
-        assert r.status_code == 200
-        assert r.json()["ok"] is True
-        api_client.post("/actuator", json={"name": "fuel_vent", "state": 0})
-
-    def test_actuator_invalid_state(self, api_client):
-        r = api_client.post("/actuator", json={"name": "fuel_vent", "state": 99})
-        assert r.status_code == 422
-
-    def test_actuator_unknown_name(self, api_client):
-        r = api_client.post("/actuator", json={"name": "mystery_valve", "state": 1})
-        assert r.status_code == 422
-
     def test_status_reports_null_name_when_idle(self, api_client):
         _ensure_idle(api_client)
         time.sleep(0.2)   # a batch after going idle
         assert api_client.get("/status").json()["sequence_name"] is None
-
-    def test_deenergize_endpoint(self, api_client):
-        r = api_client.post("/deenergize")
-        assert r.status_code == 200
-        assert r.json()["ok"] is True
-
-    def test_tare_endpoint(self, api_client):
-        r = api_client.post("/tare")
-        assert r.status_code == 200
-        assert r.json()["ok"] is True
-
-    def test_abort_endpoint(self, api_client):
-        r = api_client.post("/abort")
-        assert r.status_code == 200
-        assert r.json()["ok"] is True
-
-    def test_calibration_update_endpoint(self, api_client):
-        r = api_client.post("/calibration", json={
-            "tag": "pt0", "slope": 500.0, "intercept": 0.0
-        })
-        assert r.status_code == 200
-        assert r.json()["ok"] is True
-
-    def test_calibration_unknown_tag_422(self, api_client):
-        r = api_client.post("/calibration", json={
-            "tag": "pt0_typo", "slope": 500.0, "intercept": 0.0
-        })
-        assert r.status_code == 422
-
-    def test_log_start_and_stop(self, api_client):
-        r_start = api_client.post("/log/start", json={"prefix": "test_log"})
-        assert r_start.status_code == 200
-        assert r_start.json()["ok"] is True
-        time.sleep(0.1)
-        r_stop = api_client.post("/log/stop")
-        assert r_stop.status_code == 200
-
-    def test_log_start_bad_prefix_422(self, api_client):
-        r = api_client.post("/log/start", json={"prefix": "../escape"})
-        assert r.status_code == 422
-
-    def test_log_start_conflict(self, api_client):
-        api_client.post("/log/start", json={"prefix": "conflict_a"})
-        r = api_client.post("/log/start", json={"prefix": "conflict_b"})
-        # Should 409 because already recording
-        assert r.status_code == 409
-        api_client.post("/log/stop")
-
-    def test_fire_then_abort(self, api_client):
-        _ensure_idle(api_client)
-        r_fire = api_client.post("/fire")
-        assert r_fire.status_code == 200, (
-            f"Fire returned {r_fire.status_code}: {r_fire.json()}"
-        )
-        time.sleep(0.1)
-        r_abort = api_client.post("/abort")
-        assert r_abort.status_code == 200
 
     def test_fire_conflict(self, api_client):
         _ensure_idle(api_client)
@@ -217,43 +116,12 @@ class TestAPI:
         assert r.status_code == 409
         api_client.post("/sequence/stop")
 
-    def test_manual_actuator_command_stops_fire(self, api_client):
-        _ensure_idle(api_client)
-        _start(api_client, "/fire")
-
-        r = api_client.post("/actuator", json={"name": "fuel_vent", "state": 1})
-
-        assert r.status_code == 200
-        assert api_module._engine._sequence_active is False
-        assert api_module._engine._device.actuator_states()["fuel_vent"].state == 1
-
-    def test_manual_actuator_command_is_rejected_during_abort(self, api_client):
-        _ensure_idle(api_client)
-        assert api_client.post("/abort").status_code == 200
-        assert api_module._engine._sequence_name == "abort"
-
-        r = api_client.post("/actuator", json={"name": "fuel_vent", "state": 1})
-
-        assert r.status_code == 409
-        _ensure_idle(api_client)
-
     def test_sequence_get_returns_named_steps(self, api_client):
         r = api_client.get("/sequence")
         assert r.status_code == 200
-        names = [s["name"] for s in r.json()["steps"]]
-        assert len(names) == 10
-        assert "purge_open" in names
-        assert "purge_final_close" in names
-
-    def test_sequence_time_backward_rejected_while_running(self, api_client):
-        _ensure_idle(api_client)
-        _start(api_client, "/fire")
-        try:
-            time.sleep(0.05)  # past T=0, so seconds=0 is a backward seek
-            r = api_client.post("/sequence/time", json={"seconds": 0})
-            assert r.status_code == 409
-        finally:
-            api_client.post("/sequence/stop")   # fast: no abort.yaml tail to drain
+        steps = r.json()["steps"]
+        # Content is Liquids' call (fire.yaml Rev 2); only the shape is checked here.
+        assert steps and all(s["name"] and s["actions"] for s in steps)
 
     def test_sequence_stop_resets_timer_when_idle(self, api_client):
         _ensure_idle(api_client)
@@ -266,111 +134,12 @@ class TestAPI:
         assert stopped.status_code == 200
         assert stopped.json()["sequence_time_ms"] == 0
 
-    def test_sequence_time_forward_while_running_replays_and_keeps_ticking(self, api_client):
-        _ensure_idle(api_client)
-        _start(api_client, "/fire")
-        try:
-            r = api_client.post("/sequence/time", json={"seconds": 5.0})
-            assert r.status_code == 200
-            assert r.json()["sequence_time_ms"] >= 5000
-
-            # The jump fires main_valves_open (T+5.0s) immediately.
-            # /actuators updates on the next batch.
-            time.sleep(0.3)
-            actuators = api_client.get("/actuators").json()
-            assert actuators["lox_main"]["state"] == 1
-
-            # Ticking resumed live from the new position, not left stopped.
-            status = api_client.get("/status").json()
-            assert status["sequence_active"] is True
-        finally:
-            api_client.post("/sequence/stop")
-
-    def test_sequence_step_unknown_name_422(self, api_client):
-        # An unknown name is rejected before any running-state check, so
-        # this doesn't depend on idle state (see jump_to_step()).
-        r = api_client.post("/sequence/step", json={"name": "not_a_real_step"})
-        assert r.status_code == 422
-
-    def test_sequence_start_stop_roundtrip(self, api_client):
-        _ensure_idle(api_client)
-        _start(api_client, "/fire")
-        assert api_client.post("/sequence/stop").status_code == 200   # pause
-
-        body = _start(api_client, "/sequence/start")                  # resume
-        assert set(body) == {"step", "state", "server_time_ms", "sequence_time_ms"}
-
-        r_stop = api_client.post("/sequence/stop")
-        assert r_stop.status_code == 200
-
-        # /status lags by up to one batch.
-        time.sleep(0.3)
-        status = api_client.get("/status").json()
-        assert status["sequence_active"] is False
-
     def test_sequence_start_conflicts_with_active_fire(self, api_client):
         _ensure_idle(api_client)
         _start(api_client, "/fire")
         r = api_client.post("/sequence/start")
         assert r.status_code == 409
         api_client.post("/sequence/stop")   # fast: no abort.yaml tail to drain
-
-    def test_sequence_start_refused_after_abort_until_fresh_fire(self, api_client):
-        _ensure_idle(api_client)
-        _start(api_client, "/fire")
-        time.sleep(0.1)
-        api_client.post("/abort")
-        _ensure_idle(api_client)      # cut abort.yaml's tail short
-
-        r = api_client.post("/sequence/start")
-        assert r.status_code == 409
-
-        _start(api_client, "/fire")   # fresh fire clears the invalidation
-        api_client.post("/sequence/stop")
-
-    def test_sequence_start_mismatch_409_lists_differences(self, tmp_path):
-        seq_dir = tmp_path / "sequences"
-        seq_dir.mkdir()
-        (seq_dir / "fire.yaml").write_text(yaml.safe_dump({
-            "post_record_seconds": 0,
-            "steps": [
-                {"name": "purge", "actions": [[0.0, "lox_purge", 1]]},
-                {"name": "later", "actions": [[100.0, "fuel_purge", 1]]},
-            ],
-        }))
-        engine = make_engine(sequence_dir=str(seq_dir))
-        prev_engine, prev_logger = api_module._engine, api_module._logger
-        api_module.set_engine(engine)
-        try:
-            client = TestClient(app)
-            engine.fire()
-            time.sleep(0.1)
-            engine.stop_sequence()
-            engine.write_actuator("lox_purge", 0)
-
-            r = client.post("/sequence/start")
-            assert r.status_code == 409
-            assert r.json()["differences"] == [
-                {"actuator": "lox_purge", "expected": 1, "actual": 0}
-            ]
-            assert client.post(
-                "/sequence/start", json={"on_mismatch": "maybe"}
-            ).status_code == 422
-
-            r = client.post("/sequence/start", json={"on_mismatch": "converge"})
-            assert r.status_code == 200
-            engine.stop_sequence()
-        finally:
-            api_module.set_engine(prev_engine, prev_logger)
-
-    def test_snapshot_does_not_error_under_concurrent_polls(self, api_client):
-        """10 rapid-fire polls should all return 200."""
-        results = []
-        for _ in range(10):
-            r = api_client.get("/snapshot")
-            results.append(r.status_code)
-        assert all(s == 200 for s in results), f"Some polls failed: {results}"
-
 
 # -- Data Freshness --------------------------
 
@@ -389,42 +158,6 @@ class TestDataFreshnessAPI:
         r = api_client.get("/snapshot")
         assert r.status_code == 200
         assert "data_age_s" in r.json()
-
-    def test_snapshot_returns_500_when_stale(self):
-        """Own engine, so breaking it can't affect other tests; api.py's
-        module-level engine is saved and restored."""
-        prev_engine, prev_logger = api_module._engine, api_module._logger
-
-        engine = make_engine()
-        logger = Logger(output_dir=tempfile.mkdtemp(), channels=engine.channel_specs)
-        logger.open()
-        engine.start()
-        api_module.set_engine(engine, logger)
-        wait_for_first_batch(engine)
-
-        try:
-            device = engine._device
-
-            def always_fail():
-                raise RuntimeError("simulated comms loss")
-
-            device.stream_read = always_fail
-            time.sleep(1.3)   # > _DATA_STALE_THRESHOLD_S (1.0s)
-
-            client = TestClient(app)
-
-            r_snap = client.get("/snapshot")
-            assert r_snap.status_code == 500
-
-            # /status must still succeed and report the staleness, never error.
-            r_status = client.get("/status")
-            assert r_status.status_code == 200
-            assert r_status.json()["stale"] is True
-        finally:
-            engine.stop()
-            logger.close()
-            api_module.set_engine(prev_engine, prev_logger)
-
 
 # -- Foreground Write Mutex ------------------------
 

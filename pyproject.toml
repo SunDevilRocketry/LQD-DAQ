@@ -49,4 +49,11 @@ version = { attr = "daq.__version__" }
 include = ["daq*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/software", "tests/test_calculations.py"]
+testpaths = ["tests/software", "tests/spec", "tests/test_calculations.py"]
+
+# Mutation testing of the safety code: `mutmut run`, then `mutmut browse`.
+[tool.mutmut]
+source_paths = ["daq/"]
+only_mutate = ["daq/engine.py", "daq/hardware/interface.py"]
+also_copy = ["tests/", "sequences/", "actuators.yaml", "channels.yaml", "config.yaml"]
+pytest_add_cli_args_test_selection = ["tests/software", "tests/spec", "tests/test_calculations.py"]
