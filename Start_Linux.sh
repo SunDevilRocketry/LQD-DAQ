@@ -168,7 +168,7 @@ fi
 
 if [ "$1" = "--test" ]; then
     echo "=== Running test suite (mock hardware, no LabJack required) ==="
-    "$PYEXE" -m pytest tests/software tests/test_calculations.py -v
+    "$PYEXE" -m pytest tests/software tests/spec tests/test_calculations.py -v
     exit $?
 fi
 

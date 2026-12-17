@@ -5,7 +5,6 @@ daq/engine.py against MockLabJack: snapshots, actuators, reconnect,
 thresholds, staleness, sequences and the CJC poll.
 """
 
-import csv
 import json
 import os
 import threading
@@ -17,7 +16,6 @@ import yaml
 from daq.calculations import psi_to_pa
 from daq.engine import (
     FIRE_ABORTED,
-    FIRE_COMPLETED,
     FIRE_IDLE,
     FIRE_PAUSED,
     FIRE_RUNNING,
@@ -25,7 +23,6 @@ from daq.engine import (
     ResumeMismatch,
     SequenceRefused,
 )
-from daq.logger import Logger
 from daq.manifest import ActuatorReading, load_actuators
 
 from tests.software._helpers import (
@@ -34,11 +31,64 @@ from tests.software._helpers import (
     REPO_ACTUATORS,
     REPO_CONFIG,
     UNWIRED_ACTUATORS,
-    full_channels,
     make_engine,
     unstepped_repo_actuators,
     wait_for_first_batch,
 )
+
+
+def _wait_until(pred, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"condition not met within {timeout} s")
+
+
+def _raise(*_):
+    raise RuntimeError("LJM timeout")
+
+
+def _override(stream_read, tag, volts):
+    """stream_read with one channel held at volts()."""
+    def read():
+        batch = stream_read()
+        batch[tag] = [volts()] * len(batch["scan_times"])
+        return batch
+    return read
+
+
+def _feed(engine, volts=None, backlog=None, cjc=25.0, dio=None, actuators=None):
+    """Swap the mock's outputs at the device boundary; cjc and dio may be callables that raise."""
+    dev = engine._device
+    real_states = dev.actuator_states
+    for tag, v in (volts or {}).items():
+        dev.stream_read = _override(dev.stream_read, tag, lambda v=v: v)
+    if backlog is not None:
+        read = dev.stream_read
+        def with_backlog():
+            batch = read()
+            batch["backlog_device"] = [backlog()]
+            return batch
+        dev.stream_read = with_backlog
+    dev.read_cjc_celsius = cjc if callable(cjc) else (lambda: cjc)
+    if dio is not None:
+        dev.read_dio_inputs = dio
+    if actuators is not None:
+        dev.actuator_states = lambda: {**real_states(), **actuators}
+    return engine
+
+
+def _snapshot_channel(engine, tag):
+    """One channel's reading from a started engine's first batch."""
+    engine.start()
+    try:
+        wait_for_first_batch(engine)
+        time.sleep(0.1)
+        return engine.snapshot.channels[tag]
+    finally:
+        engine.stop()
 
 
 # -- Background Engine Pipeline Integration -------------------
@@ -53,9 +103,6 @@ class TestEngine:
     def teardown_method(self):
         self.engine.stop()
 
-    def test_snapshot_is_streaming(self):
-        assert self.engine.snapshot.streaming is True
-
     def test_snapshot_channels_match_manifest(self):
         """Every channel in channels.yaml is reported, active or not."""
         snap = self.engine.snapshot
@@ -68,30 +115,10 @@ class TestEngine:
         for tag in ("pt0", "pt1", "pt2"):
             assert channels[tag].value is not None, f"{tag} is None"
 
-    def test_snapshot_pressures_in_engineering_range(self):
-        # Mock tanks idle at 0 psig and hold with every valve closed.
-        self.engine._device._psi.update(lox=200.0, fuel=200.0)
-        time.sleep(0.3)
-        channels = self.engine.snapshot.channels
-        for tag in ("pt0", "pt1"):
-            v = channels[tag].value
-            assert psi_to_pa(50) < v < psi_to_pa(500), f"{tag}={v}"
-
-    def test_inactive_channel_reported_with_no_value(self):
-        reading = self.engine.snapshot.channels["pt7"]
-        assert reading.value is None
-        assert reading.unit == "Pa"
-
     def test_snapshot_has_tc_values(self):
         # TCs are batch-averaged; need a couple of batches
         time.sleep(0.3)
         assert self.engine.snapshot.channels["tc0"].value is not None
-
-    def test_snapshot_has_actuator_dict(self):
-        snap = self.engine.snapshot
-        assert isinstance(snap.actuators, dict)
-        assert "lox_main" in snap.actuators
-        assert snap.actuators["lox_main"].moving is False
 
     def test_stepper_reports_moving_during_commanded_move(self):
         """A stepper is moving for the burst; a solenoid never is."""
@@ -100,20 +127,6 @@ class TestEngine:
         actuators = self.engine.snapshot.actuators
         assert actuators["lox_main"].moving is True
         assert actuators["lox_purge"].moving is False
-
-    def test_photogate_level_and_position_follow_the_main(self):
-        """Polled out-of-band like CJC: blocked/closed at rest, clear/open after opening."""
-        time.sleep(0.6)   # at least one out-of-band poll
-        snap = self.engine.snapshot
-        assert snap.channels["pos_lox_main"].value == 1
-        assert snap.actuators["lox_main"].position == "closed"
-
-        self.engine.write_actuator("lox_main", 1)
-        time.sleep(1.2)   # burst done, then at least one more poll
-        snap = self.engine.snapshot
-        assert snap.channels["pos_lox_main"].value == 0
-        assert snap.actuators["lox_main"].position == "open"
-        assert snap.actuators["lox_purge"].position is None
 
     def test_vent_sense_follows_the_vent(self):
         time.sleep(0.6)
@@ -126,81 +139,6 @@ class TestEngine:
         snap = self.engine.snapshot
         assert snap.channels["fuel_vent_sense"].value == 1
         assert snap.actuators["fuel_vent"].position == "powered"
-
-    def test_snapshot_using_mock_true(self):
-        assert self.engine.snapshot.using_mock is True
-
-    def test_manual_actuator_command(self):
-        self.engine.write_actuator("fuel_vent", 1)
-        time.sleep(0.15)
-        snap = self.engine.snapshot
-        assert snap.actuators["fuel_vent"].state == 1
-
-    def test_deenergize_clears_actuators(self):
-        self.engine.write_actuator("fuel_vent", 1)
-        time.sleep(0.05)
-        self.engine.deenergize()
-        time.sleep(0.15)
-        snap = self.engine.snapshot
-        assert snap.actuators["fuel_vent"].state == 0
-
-    def test_tare_zeroes_a_loaded_cell(self):
-        # The mock LC rests near 0, so offset it first or tare proves nothing.
-        self.engine.update_calibration("lc0", slope=440.92, intercept=100.0)
-        time.sleep(0.25)
-        before = self.engine.snapshot.channels["lc0"].value
-        assert before is not None and before > 50.0
-
-        self.engine.tare()
-        time.sleep(0.25)
-        after = self.engine.snapshot.channels["lc0"].value
-        assert abs(after) < 5.0, f"lc0 after tare: {after}"
-
-    def test_event_log_has_entries(self):
-        log = self.engine.event_log
-        assert len(log) > 0
-        assert any("Engine" in e or "Stream" in e or "Mock" in e for e in log)
-
-    def test_snapshot_replaces_atomically(self):
-        errors = []
-
-        def reader():
-            for _ in range(50):
-                try:
-                    snap = self.engine.snapshot
-                    _ = snap.channels
-                    _ = snap.actuators
-                    time.sleep(0.01)
-                except Exception as exc:
-                    errors.append(exc)
-
-        t = threading.Thread(target=reader)
-        t.start()
-        t.join()
-        assert not errors, f"Concurrent read errors: {errors}"
-
-    def test_sequence_blocks_manual_commands(self):
-        """Manual actuator commands remain blocked during the abort sequence."""
-        self.engine.abort()   # the fixture's abort.yaml is runnable and takes ~10 s
-        assert self.engine._sequence_active
-        assert self.engine._sequence_name == "abort"
-        with pytest.raises(RuntimeError):
-            self.engine.write_actuator("lox_main", 1)
-
-    def test_update_calibration_changes_snapshot(self):
-        """Doubling pt0's slope should roughly double its reading."""
-        self.engine._device._psi["fuel"] = 200.0  # pt0; held: no valve is open
-        time.sleep(0.3)
-        before = self.engine.snapshot.channels["pt0"].value
-        assert before is not None
-
-        self.engine.update_calibration("pt0", slope=800.0, intercept=0.0)
-        time.sleep(0.3)
-        after = self.engine.snapshot.channels["pt0"].value
-
-        assert after is not None
-        # Wide tolerance: the mock drifts and adds noise between batches.
-        assert 1.8 < after / before < 2.2, f"{before} -> {after}"
 
     def test_stop_and_snapshot_streaming_false(self):
         self.engine.stop()
@@ -262,77 +200,6 @@ class TestEngineReconnect:
 
         engine.stop()
 
-    def test_comms_loss_mid_fire_aborts_and_states_match(self, tmp_path):
-        seq_dir = tmp_path / "sequences"
-        seq_dir.mkdir()
-        (seq_dir / "fire.yaml").write_text(yaml.safe_dump({
-            "post_record_seconds": 0,
-            "steps": [
-                {"name": "open", "actions": [[0.0, "tank_depress", 1]]},
-                {"name": "later", "actions": [[100.0, "fuel_purge", 1]]},
-            ],
-        }))
-        (seq_dir / "abort.yaml").write_text(yaml.safe_dump(
-            {"post_record_seconds": 0, "steps": [[0.0, "tank_depress", 0]]}
-        ))
-        engine = make_engine(sequence_dir=str(seq_dir))
-        engine.start()
-        try:
-            wait_for_first_batch(engine)
-            engine.fire()
-            time.sleep(0.2)
-            assert engine._device.actuator_states()["tank_depress"].state == 1
-
-            device = engine._device
-            original = device.stream_read
-            fails = {"n": 0}
-
-            def flaky():
-                if fails["n"] < 3:
-                    fails["n"] += 1
-                    raise RuntimeError("simulated comms loss")
-                return original()
-
-            device.stream_read = flaky
-            deadline = time.time() + 10.0
-            while time.time() < deadline:
-                if any("Reconnected" in e for e in engine.event_log):
-                    break
-                time.sleep(0.1)
-            time.sleep(0.3)   # a batch after the reconnect
-
-            assert not engine._sequence_active
-            assert engine.sequence_status()["state"] == FIRE_ABORTED
-            assert engine.snapshot.actuators["tank_depress"].state == 0
-            assert not any("Sequence 'abort' starting" in e for e in engine.event_log)
-        finally:
-            engine.stop()
-
-    def test_stream_flag_goes_false_during_outage(self):
-        """streaming goes False as soon as reads fail."""
-        engine = make_engine()
-        engine.start()
-        wait_for_first_batch(engine)
-
-        device = engine._device
-
-        def always_fail():
-            raise RuntimeError("simulated comms loss")
-
-        device.stream_read = always_fail
-
-        deadline = time.time() + 2.0
-        saw_false = False
-        while time.time() < deadline:
-            if engine.snapshot.streaming is False:
-                saw_false = True
-                break
-            time.sleep(0.05)
-
-        assert saw_false, "streaming flag never went False during the outage"
-        engine.stop()
-
-
 # -- Threshold Config Conversion (psi input -> Pa internal) -----
 
 class TestThresholdConversion:
@@ -346,17 +213,6 @@ class TestThresholdConversion:
         assert abs(pt0["normal"][1]  - psi_to_pa(250)) < 1e-6
         assert abs(pt0["warning"][0] - psi_to_pa(50))  < 1e-6
         assert abs(pt0["warning"][1] - psi_to_pa(300)) < 1e-6
-
-    def test_every_manifest_pressure_channel_converts(self):
-        engine = make_engine()
-        pt_ids = [
-            spec.id for spec in engine.channel_specs
-            if spec.type == "pt_direct"
-        ]
-        raw = {tag: {"normal": [10, 20], "warning": [5, 25]} for tag in pt_ids}
-        engine = make_engine(thresholds=raw)
-        for tag in pt_ids:
-            assert abs(engine.thresholds[tag]["normal"][0] - psi_to_pa(10)) < 1e-6
 
     def test_temperature_channel_passthrough(self):
         raw = {"tc0": {"normal": [-200, -140], "warning": [-210, -130]}}
@@ -386,32 +242,22 @@ class TestChannelStatus:
     def _engine(self, bands):
         return make_engine(thresholds={"pt0": bands})
 
-    def test_inside_normal_is_nominal(self):
+    @pytest.mark.parametrize("tank_psi, expected", [
+        (200, "NOMINAL"), (350, "CAUTION"), (450, "WARNING"),
+    ])
+    def test_bands_classify_the_live_reading(self, tank_psi, expected):
         eng = self._engine({"normal": [100, 300], "warning": [50, 400]})
-        assert eng._channel_status("pt0", psi_to_pa(200)) == "NOMINAL"
-
-    def test_outside_normal_inside_warning_is_caution(self):
-        eng = self._engine({"normal": [100, 300], "warning": [50, 400]})
-        assert eng._channel_status("pt0", psi_to_pa(350)) == "CAUTION"
-
-    def test_outside_warning_is_warning(self):
-        eng = self._engine({"normal": [100, 300], "warning": [50, 400]})
-        assert eng._channel_status("pt0", psi_to_pa(450)) == "WARNING"
+        eng.update_calibration("pt0", slope=0.0, intercept=tank_psi)   # pt0 reads tank_psi
+        assert _snapshot_channel(eng, "pt0").status == expected
 
     def test_channel_without_bands_is_unassigned(self):
         """No bands set is a config gap, never a reassuring NOMINAL."""
-        eng = make_engine()
-        assert eng._channel_status("pt0", psi_to_pa(200)) == "UNCONFIGURED"
-
-    def test_unassigned_wins_even_with_no_reading(self):
-        """UNCONFIGURED describes the config, so it doesn't need a value."""
-        eng = make_engine()
-        assert eng._channel_status("pt0", None) == "UNCONFIGURED"
+        assert _snapshot_channel(make_engine(), "pt0").status == "UNCONFIGURED"
 
     def test_monitored_channel_with_no_reading_has_no_status(self):
-        """Bands exist but there's nothing to classify this batch."""
-        eng = self._engine({"normal": [100, 300], "warning": [50, 400]})
-        assert eng._channel_status("pt0", None) is None
+        """Bands exist but pt7 is inactive, so there's nothing to classify."""
+        eng = make_engine(thresholds={"pt7": {"normal": [100, 300], "warning": [50, 400]}})
+        assert _snapshot_channel(eng, "pt7").status is None
 
     def test_inactive_channel_reports_unassigned_on_the_snapshot(self):
         eng = make_engine()
@@ -439,76 +285,13 @@ class TestChannelStatus:
 class TestDataFreshness:
     """Engine-level stale-data detection."""
 
-    def test_fresh_engine_reports_not_stale(self):
-        engine = make_engine()
-        engine.start()
-        wait_for_first_batch(engine)
-        assert engine.is_data_stale is False
-        assert engine.data_age_seconds < 1.0
-        engine.stop()
-
     def test_never_streamed_engine_is_infinitely_stale(self):
         engine = make_engine()
         # No batch before start(), so stale.
         assert engine.data_age_seconds == float("inf")
         assert engine.is_data_stale is True
 
-    def test_data_age_grows_during_outage(self):
-        engine = make_engine()
-        engine.start()
-        wait_for_first_batch(engine)
-
-        device = engine._device
-
-        def always_fail():
-            raise RuntimeError("simulated comms loss")
-
-        device.stream_read = always_fail
-
-        time.sleep(1.3)   # > _DATA_STALE_THRESHOLD_S (1.0s)
-        assert engine.is_data_stale is True
-        assert engine.data_age_seconds > 1.0
-        engine.stop()
-
-
 # -- First-batch wait ----------------------------------------
-
-class TestFirstBatchWait:
-    """Wait for a populated snapshot, not a fixed sleep (that flaked under load)."""
-
-    @staticmethod
-    def _delay_first_batch(engine, delay_s: float) -> None:
-        """Stall the device's first stream_read, as a loaded CPU would."""
-        original = engine._device.stream_read
-        state = {"first": True}
-
-        def slow_stream_read():
-            if state["first"]:
-                state["first"] = False
-                time.sleep(delay_s)
-            return original()
-
-        engine._device.stream_read = slow_stream_read
-
-    def test_wait_survives_a_first_batch_slower_than_the_old_sleep(self):
-        engine = make_engine()
-        self._delay_first_batch(engine, 0.6)
-        engine.start()
-        try:
-            time.sleep(0.3)     # exactly what setup_method used to do
-            assert not engine.snapshot.channels, (
-                "first batch landed early - test no longer reproduces the flake"
-            )
-            wait_for_first_batch(engine)
-            assert engine.snapshot.channels["pt0"].value is not None
-        finally:
-            engine.stop()
-
-    def test_wait_raises_a_clear_message_if_no_batch_ever_lands(self):
-        engine = make_engine()
-        with pytest.raises(AssertionError, match="no populated snapshot"):
-            wait_for_first_batch(engine, timeout=0.2)
-
 
 # -- Unwired actuators  -----------
 
@@ -633,10 +416,11 @@ class TestActuatorNormalState:
 
     def test_logs_word_normally_open_valves_by_how_they_move(self):
         engine = make_engine(actuators_path=REPO_ACTUATORS)
-        assert engine._word("fuel_vent", 1) == "CLOSED"
-        assert engine._word("fuel_vent", 0) == "OPEN"
-        assert engine._word("lox_press", 1) == "OPEN"
-        assert engine._word("lox_main", 0) == "CLOSED"
+        for name, state in (("fuel_vent", 1), ("fuel_vent", 0), ("lox_press", 1)):
+            engine.write_actuator(name, state)
+        log = engine.event_log
+        for line in ("fuel_vent -> CLOSED", "fuel_vent -> OPEN", "lox_press -> OPEN"):
+            assert any(line in e for e in log), line
 
 
 class TestDerivedChannels:
@@ -659,49 +443,49 @@ class TestDerivedChannels:
         },
     }
 
-    @staticmethod
-    def _latest(dp0=psi_to_pa(100.0), dp1=psi_to_pa(50.0), tc0=-160.0):
-        return {"dpt0": dp0, "dpt1": dp1, "tc0": tc0}
-
-    def _engine(self, cfg=None):
-        return make_engine(derived=cfg if cfg is not None else self.CFG)
+    def _derived(self, cfg=None, dp0=100.0, dp1=50.0, cjc=25.0):
+        """snapshot.derived with dpt0/dpt1 held at dp0/dp1 psi; cjc=None fails the CJC read, so no tc0."""
+        eng = make_engine(derived=cfg if cfg is not None else self.CFG)
+        eng.update_calibration("dpt0", slope=0.0, intercept=dp0)
+        eng.update_calibration("dpt1", slope=0.0, intercept=dp1)
+        _feed(eng, cjc=_raise if cjc is None else cjc)
+        eng.start()
+        try:
+            _wait_until(lambda: eng.snapshot.derived
+                        and eng.snapshot.channels["dpt1"].value is not None)
+            time.sleep(0.6)   # past a CJC poll
+            return dict(eng.snapshot.derived)
+        finally:
+            eng.stop()
 
     def test_every_output_is_always_present(self):
         """Shape is stable even with no config - values go null, keys don't."""
-        result = make_engine(derived={})._compute_derived(self._latest())
+        result = self._derived(cfg={})
         assert set(result) == _DERIVED_KEYS
         assert all(v is None for v in result.values())
 
-    def test_fuel_flow_computes_without_a_thermocouple(self):
-        """Fuel density is a constant, so fuel flow needs no temperature."""
-        result = self._engine()._compute_derived(self._latest(tc0=None))
+    def test_fuel_flow_needs_no_thermocouple_but_lox_flow_does(self):
+        """Fuel density is a constant; LOX density comes from a table keyed on temperature."""
+        result = self._derived(cjc=None)
         assert result["fuel_mass_flow_rate_kg_s"] > 0.0
-
-    def test_lox_flow_requires_inlet_temperature(self):
-        """LOX density comes from a table keyed on temperature."""
-        result = self._engine()._compute_derived(self._latest(tc0=None))
         assert result["lox_mass_flow_rate_kg_s"] is None
         assert result["mixture_ratio"] is None
 
     def test_non_positive_dp_yields_none(self):
-        result = self._engine()._compute_derived(self._latest(dp0=0.0, dp1=-1.0))
+        result = self._derived(dp0=0.0, dp1=-1.0)
         assert result["lox_mass_flow_rate_kg_s"] is None
         assert result["fuel_mass_flow_rate_kg_s"] is None
 
     def test_missing_geometry_yields_none_not_a_guess(self):
         cfg = {"lox": {"dp_channel": "dpt0", "inlet_temp_channel": "tc0"},
                "fuel": {"dp_channel": "dpt1"}}
-        result = self._engine(cfg)._compute_derived(self._latest())
-        assert all(v is None for v in result.values())
+        assert all(v is None for v in self._derived(cfg=cfg).values())
 
     def test_orifice_count_scales_flow(self):
         """Flow area, and so mass flow, scales linearly with element count."""
-        one  = self._engine()._compute_derived(self._latest())
-        four_cfg = {
-            "lox": self.CFG["lox"],
-            "fuel": {**self.CFG["fuel"], "orifice_count": 4},
-        }
-        four = self._engine(four_cfg)._compute_derived(self._latest())
+        one = self._derived()
+        four = self._derived(cfg={"lox": self.CFG["lox"],
+                                  "fuel": {**self.CFG["fuel"], "orifice_count": 4}})
         ratio = four["fuel_mass_flow_rate_kg_s"] / one["fuel_mass_flow_rate_kg_s"]
         assert abs(ratio - 4.0) < 1e-9
 
@@ -774,43 +558,12 @@ class TestFireRefusalReachesTheCaller:
         with pytest.raises(SequenceRefused, match="not wired"):
             engine.fire()
 
-    def test_a_drivable_fire_still_starts(self, tmp_path):
-        engine = self._engine(tmp_path, [[0.0, "tank_depress", 1]],
-                              actuators_path=None)
-        engine.fire()
-        assert engine._sequence_thread is not None
-        engine._sequence_thread.join(timeout=5.0)
-
-    def test_abort_never_raises_and_still_safes_the_hardware(self, tmp_path):
-        """abort() swallows the refusal and still de-energises."""
-        engine = self._engine(tmp_path, [[0.0, "tank_depress", 0]],
-                              name="abort.yaml")
-        calls = []
-        engine._device.all_safe = lambda: calls.append("all_safe")
-
-        engine.abort()   # must not raise
-
-        assert calls and set(calls) == {"all_safe"}
-        assert any("REFUSED" in e for e in engine.event_log)
-
     @pytest.mark.parametrize("state", [2, -1, 0.5, True, "1"])
     def test_fire_refuses_a_state_other_than_0_or_1(self, tmp_path, state):
         engine = self._engine(tmp_path, [[0.0, "tank_depress", state]],
                               actuators_path=None)
         with pytest.raises(SequenceRefused, match="state must be 0 or 1"):
             engine.fire()
-
-    def test_abort_with_a_bad_state_still_safes_the_hardware(self, tmp_path):
-        engine = self._engine(tmp_path, [[0.0, "tank_depress", 2]],
-                              name="abort.yaml", actuators_path=None)
-        calls = []
-        engine._device.all_safe = lambda: calls.append("all_safe")
-
-        engine.abort()
-
-        assert calls and set(calls) == {"all_safe"}
-        assert any("state must be 0 or 1" in e for e in engine.event_log)
-
 
 class TestFireSequencing:
     """
@@ -862,104 +615,6 @@ class TestFireSequencing:
         assert status["step"] == "beta"
         assert status["sequence_time_ms"] == 50
 
-    def test_backward_jump_refused_while_running(self, tmp_path):
-        # Engine not started, so check the live flag, not the snapshot.
-        engine = self._engine(tmp_path)
-        engine.start_sequence()
-        time.sleep(0.1)  # well past alpha/beta, clearly ahead of T+0
-        try:
-            assert engine._sequence_active is True
-            with pytest.raises(RuntimeError):
-                engine.set_sequence_time(0.0)
-            with pytest.raises(RuntimeError):
-                engine.jump_to_step("alpha")  # alpha is behind the current position
-        finally:
-            engine.stop_sequence()
-
-    def test_forward_jump_while_running_replays_skipped_actions(self, tmp_path):
-        engine = self._engine(tmp_path)
-        calls = []
-        orig_write = engine._device.write_actuator
-        def spy(name, state):
-            calls.append((name, state))
-            return orig_write(name, state)
-        engine._device.write_actuator = spy
-
-        engine.start_sequence()
-        status = engine.set_sequence_time(50.0)  # immediately, before alpha/beta tick naturally
-
-        # The jump fired alpha and beta, not gamma (T+100 s).
-        assert set(calls) == {("tank_depress", 1), ("lox_purge", 1), ("fuel_vent", 1)}
-        assert status["step"] == "beta"
-        # A few microseconds pass before this read.
-        assert 50000 <= status["sequence_time_ms"] < 50050
-
-        # Still ticking from the new position.
-        assert engine._sequence_active is True
-        engine.stop_sequence()
-
-    def test_step_unknown_name_raises_keyerror(self, tmp_path):
-        engine = self._engine(tmp_path)
-        with pytest.raises(KeyError):
-            engine.jump_to_step("not_a_real_step")
-
-    def test_stop_freezes_without_abort_or_all_safe_or_stopping_recording(self, tmp_path):
-        logger = _StubLogger()
-        engine = self._engine(tmp_path, logger=logger)
-        all_safe_calls = []
-        engine._device.all_safe = lambda: all_safe_calls.append("all_safe")
-
-        engine.fire()
-        time.sleep(0.15)  # let alpha + beta apply; gamma is 100s out
-        status = engine.stop_sequence()
-
-        assert engine._sequence_active is False
-        assert engine._fire_state == FIRE_PAUSED
-        assert all_safe_calls == []
-        assert logger.stop_calls == 0
-        assert status["step"] == "beta"
-        assert status["state"] == FIRE_PAUSED
-        # Clock freezes at the pause, not back at beta (T+0.06).
-        assert status["sequence_time_ms"] >= 150
-
-    def test_manual_actuator_command_pauses_fire_before_toggling(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine.start_sequence()
-        assert engine._sequence_name == "fire"
-
-        engine.write_actuator("fuel_vent", 1)
-
-        assert engine._sequence_active is False
-        assert engine._fire_state == FIRE_PAUSED
-        assert engine._device.actuator_states()["fuel_vent"].state == 1
-
-    def test_manual_actuator_command_still_rejected_during_abort(self, tmp_path):
-        engine = self._engine(tmp_path)
-        abort_path = tmp_path / "sequences" / "abort.yaml"
-        abort_path.write_text(yaml.safe_dump({
-            "post_record_seconds": 0,
-            "steps": [[100.0, "tank_depress", 0]],
-        }))
-        engine.abort()
-        assert engine._sequence_name == "abort"
-
-        try:
-            with pytest.raises(RuntimeError, match="sequence is running"):
-                engine.write_actuator("fuel_vent", 1)
-        finally:
-            engine._halt_sequence()
-
-    def test_stop_resets_timer_when_no_sequence_is_running(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine.set_sequence_time(5.0)
-
-        status = engine.stop_sequence()
-
-        assert status["sequence_time_ms"] == 0
-        assert engine._fire_t0 is None
-        assert engine._fire_position_s == 0.0
-        assert engine._fire_next_idx == 0
-
     def test_stop_then_start_resumes_without_replaying_earlier_actions(self, tmp_path):
         engine = self._engine(tmp_path)
         calls = []
@@ -982,69 +637,17 @@ class TestFireSequencing:
 
         assert calls == first_round, "resuming replayed an already-applied action"
 
-    def test_abort_still_preempts_mid_run_fire_and_invalidates_position(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine.fire()
-        time.sleep(0.15)  # alpha + beta applied, sitting on gamma (100s out)
-
-        engine.abort()
-        if engine._sequence_thread:
-            engine._sequence_thread.join(timeout=2.0)
-
-        assert any("ABORT" in e or "[abort]" in e for e in engine.event_log)
-        # Frozen, not reset; only a fresh fire() can resume.
-        assert engine._fire_position_s >= 0.15
-        assert engine._fire_invalidated is True
-        assert engine._sequence_active is False
-        assert engine._fire_state == FIRE_ABORTED
-        with pytest.raises(RuntimeError):
-            engine.start_sequence()
-
-    def test_fire_after_abort_clears_invalidation(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine.fire()
-        time.sleep(0.15)
-        engine.abort()
-        if engine._sequence_thread:
-            engine._sequence_thread.join(timeout=2.0)
-        assert engine._fire_invalidated is True
-        assert engine._fire_state == FIRE_ABORTED
-
-        engine.fire()  # fresh fire clears the invalidation and starts at T=0
-        assert engine._fire_invalidated is False
-        assert engine._fire_state == FIRE_RUNNING
-        time.sleep(0.05)
-        assert engine._sequence_active is True
-        engine.stop_sequence()
-
-    def test_natural_completion_keeps_the_clock_running(self, tmp_path):
-        """After the last action the clock keeps counting."""
-        engine = self._engine(tmp_path, fire_steps={
-            "post_record_seconds": 0,
-            "steps": [{"name": "only", "actions": [[0.01, "tank_depress", 1]]}],
-        })
-        engine.fire()
-        time.sleep(0.1)  # completes within this window
-        assert engine._sequence_active is False
-        assert engine._fire_invalidated is False
-        assert engine._fire_state == FIRE_COMPLETED
-
-        status1 = engine.sequence_status()
-        time.sleep(0.1)
-        status2 = engine.sequence_status()
-        assert status2["sequence_time_ms"] > status1["sequence_time_ms"]
-        assert status1["state"] == FIRE_COMPLETED == status2["state"]
-
-
     def test_fire_while_running_raises_and_keeps_position(self, tmp_path):
         engine = self._engine(tmp_path)
         engine.fire()
         time.sleep(0.15)  # alpha and beta applied
         try:
-            before = (engine._fire_next_idx, engine._fire_position_s)
+            before = engine.sequence_status()
             with pytest.raises(RuntimeError, match="already running"):
                 engine.fire()
-            assert (engine._fire_next_idx, engine._fire_position_s) == before
+            after = engine.sequence_status()
+            assert after["state"] == FIRE_RUNNING and after["step"] == before["step"]
+            assert after["sequence_time_ms"] >= before["sequence_time_ms"]
         finally:
             engine.stop_sequence()
 
@@ -1114,32 +717,6 @@ class TestFireSequencing:
             assert engine._sequence_active
         finally:
             self._finish_abort(engine)
-
-
-class TestRepeatedAbort:
-    """A second abort while abort.yaml runs neither blocks nor starts a second thread."""
-
-    def test_second_abort_is_a_quick_no_op(self, tmp_path):
-        seq_dir = tmp_path / "sequences"
-        seq_dir.mkdir()
-        (seq_dir / "abort.yaml").write_text(yaml.safe_dump({
-            "post_record_seconds": 0,
-            "steps": [[0.0, "tank_depress", 0], [1.0, "lox_purge", 0]],
-        }))
-        engine = make_engine(sequence_dir=str(seq_dir))
-
-        engine.abort()
-        first = engine._sequence_thread
-        t0 = time.perf_counter()
-        engine.abort()
-        elapsed = time.perf_counter() - t0
-
-        assert elapsed < 0.2, f"second abort blocked for {elapsed:.2f} s"
-        assert engine._sequence_thread is first
-        assert any("already in progress" in e for e in engine.event_log)
-
-        first.join(timeout=5.0)
-        assert not engine._sequence_active
 
 
 class TestCalibrationFile:
@@ -1212,49 +789,6 @@ class TestAbortAndDeenergize:
     def _state(engine, name):
         return engine._device.actuator_states()[name].state
 
-    def test_deenergize_halts_a_fire_without_abort_yaml(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine.fire()
-        time.sleep(0.1)
-        assert self._state(engine, "ignition_arm") == 1
-
-        engine.deenergize()
-
-        assert not engine._sequence_active
-        assert engine.sequence_status()["state"] == FIRE_ABORTED
-        assert self._state(engine, "ignition_arm") == 0
-        assert not any("Sequence 'abort' starting" in e for e in engine.event_log)
-        with pytest.raises(RuntimeError, match="aborted"):
-            engine.start_sequence()
-
-    def test_pause_drops_the_igniter_and_nothing_else(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine.fire()
-        time.sleep(0.1)
-        engine._device.write_actuator("ignition_fire", 1)
-        engine._device.write_actuator("lox_purge", 1)
-
-        engine.stop_sequence()
-
-        assert self._state(engine, "ignition_arm") == 0
-        assert self._state(engine, "ignition_fire") == 0
-        assert self._state(engine, "lox_purge") == 1
-
-    def test_tare_is_refused_during_a_fire(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine.fire()
-        try:
-            with pytest.raises(RuntimeError, match="during a fire"):
-                engine.tare()
-        finally:
-            engine.stop_sequence()
-
-    def test_tare_uses_the_batch_mean(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine._lc_batch_mean = {"lc0": 12.5, "lc1": -3.0}
-        engine.tare()
-        assert engine._lc_tare == {"lc0": 12.5, "lc1": -3.0}
-
     def test_deenergize_halts_abort_yaml(self, tmp_path):
         engine = self._engine(tmp_path)
         engine.abort()
@@ -1297,25 +831,6 @@ class TestAbortAndDeenergize:
             "fire", steps, post_s, is_fire=True, abort_gen=gen
         )
 
-    def test_fallback_abort_closes_wired_mains(self, tmp_path):
-        bad = {"post_record_seconds": 0, "steps": [[0.0, "ignition_arm", 2]]}
-        engine = self._engine(tmp_path, abort=bad)
-        engine._device.write_actuator("lox_main", 1)
-
-        engine.abort()
-
-        assert self._state(engine, "lox_main") == 0
-        assert any("lox_main -> CLOSED" in e for e in engine.event_log)
-
-    def test_abort_leaves_an_already_closed_main_where_it_is(self, tmp_path):
-        close_mains = {"post_record_seconds": 0, "steps": [[0.0, "lox_main", 0]]}
-        engine = self._engine(tmp_path, abort=close_mains)
-
-        engine.abort()
-        time.sleep(0.05)   # a re-run stroke would still be moving (400 steps at 2000 Hz)
-
-        assert engine._device.actuator_states()["lox_main"].moving is False
-
     def test_fallback_abort_reports_unwired_mains(self, tmp_path):
         needs_mains = {"post_record_seconds": 0, "steps": [[0.0, "lox_main", 0]]}
         engine = self._engine(
@@ -1357,7 +872,12 @@ class TestStreamRateAndBacklog:
             channels_path=FULL_CHANNELS, actuators_path=FULL_ACTUATORS,
             stream_hz=400,
         )
-        assert engine._device.stream_rate_hz == 400
+        engine.start()
+        try:
+            _wait_until(lambda: engine.snapshot.streaming)
+            assert engine.snapshot.stream_hz == 400
+        finally:
+            engine.stop()
 
     def test_rate_below_the_sysrd_minimum_is_refused(self):
         with pytest.raises(ValueError, match="200 Hz minimum"):
@@ -1367,13 +887,14 @@ class TestStreamRateAndBacklog:
             )
 
     def test_backlog_warns_once_and_recovers(self):
-        engine = make_engine()
-        engine._check_backlog({"device": 10_000, "ljm": 0})
-        engine._check_backlog({"device": 10_000, "ljm": 0})
-        engine._check_backlog({"device": 0, "ljm": 0})
-        log = engine.event_log
-        assert sum("falling behind" in e for e in log) == 1
-        assert any("back to normal" in e for e in log)
+        levels = iter([10_000, 10_000])
+        engine = _feed(make_engine(), backlog=lambda: next(levels, 0))
+        engine.start()
+        try:
+            _wait_until(lambda: any("back to normal" in e for e in engine.event_log))
+        finally:
+            engine.stop()
+        assert sum("falling behind" in e for e in engine.event_log) == 1
 
     def test_snapshot_carries_the_backlog(self):
         engine = make_engine()
@@ -1383,39 +904,6 @@ class TestStreamRateAndBacklog:
             assert engine.snapshot.backlog == {"device": 0, "ljm": 0}
         finally:
             engine.stop()
-
-
-class TestEventsCsv:
-    """Actuator commands land in <recording>_events.csv on the time_s clock."""
-
-    def test_fire_and_manual_commands_are_recorded(self, tmp_path):
-        seq_dir = tmp_path / "sequences"
-        seq_dir.mkdir()
-        (seq_dir / "fire.yaml").write_text(yaml.safe_dump({
-            "post_record_seconds": 0,
-            "steps": [{"name": "only", "actions": [[0.0, "tank_depress", 1]]}],
-        }))
-        (seq_dir / "abort.yaml").write_text(yaml.safe_dump(
-            {"post_record_seconds": 0, "steps": [[0.0, "tank_depress", 0]]}
-        ))
-        logger = Logger(output_dir=str(tmp_path / "data"), channels=full_channels())
-        logger.open()
-        engine = make_engine(sequence_dir=str(seq_dir), logger=logger)
-        try:
-            path = logger.start_recording("manual")
-            engine.write_actuator("fuel_vent", 1)
-            engine.fire()
-            engine._sequence_thread.join(timeout=5.0)
-            logger.stop_recording()
-        finally:
-            logger.close()
-
-        with open(path[:-len(".csv")] + "_events.csv") as f:
-            rows = list(csv.DictReader(f))
-        picked = {(r["source"], r["actuator"], r["state"]) for r in rows}
-        assert ("manual", "fuel_vent", "1") in picked
-        assert ("fire", "tank_depress", "1") in picked
-        assert all(float(r["time_s"]) >= 0 for r in rows)
 
 
 class TestMockStepperDefaults:
@@ -1471,35 +959,6 @@ class TestResumeMismatch:
     def _state(engine, name):
         return engine._device.actuator_states()[name].state
 
-    def test_refuse_lists_the_differences(self, tmp_path):
-        engine = self._paused(tmp_path)
-        with pytest.raises(ResumeMismatch) as exc:
-            engine.start_sequence()
-        assert exc.value.differences == [
-            {"actuator": "ignition_arm", "expected": 1, "actual": 0},
-            {"actuator": "lox_purge", "expected": 1, "actual": 0},
-        ]
-        assert not engine._sequence_active
-
-    def test_keep_resumes_with_the_manual_state(self, tmp_path):
-        engine = self._paused(tmp_path)
-        engine.start_sequence(on_mismatch="keep")
-        try:
-            assert engine._sequence_active
-            assert self._state(engine, "lox_purge") == 0
-        finally:
-            engine.stop_sequence()
-
-    def test_converge_restores_the_sequence_state(self, tmp_path):
-        engine = self._paused(tmp_path)
-        engine.start_sequence(on_mismatch="converge")
-        try:
-            assert engine._sequence_active
-            assert self._state(engine, "lox_purge") == 1
-            assert self._state(engine, "ignition_arm") == 1
-        finally:
-            engine.stop_sequence()
-
     def test_untouched_actuators_are_not_checked(self, tmp_path):
         engine = self._paused(tmp_path)
         engine.write_actuator("fuel_purge", 1)   # fire only sets it at T+100
@@ -1553,14 +1012,15 @@ class TestTotalImpulse:
 
     IMPULSE = {"impulse": {"channels": ["lc0", "lc1"]}}
 
-    def _engine(self, tmp_path=None):
+    def _engine(self, tmp_path=None, last_action_s=0.0):
         kwargs = {"derived": self.IMPULSE}
         if tmp_path is not None:
             seq_dir = tmp_path / "sequences"
             seq_dir.mkdir()
             (seq_dir / "fire.yaml").write_text(yaml.safe_dump({
                 "post_record_seconds": 0,
-                "steps": [{"name": "only", "actions": [[0.0, "tank_depress", 1]]}],
+                "steps": [{"name": "only", "actions": [[0.0, "tank_depress", 1],
+                                                       [last_action_s, "tank_depress", 0]]}],
             }))
             kwargs["sequence_dir"] = str(seq_dir)
         return make_engine(**kwargs)
@@ -1569,12 +1029,24 @@ class TestTotalImpulse:
     def _running(engine):
         engine._impulse, engine._impulse_running = 0.0, True
 
-    def test_constant_thrust_integrates_exactly(self):
-        engine = self._engine()
-        self._running(engine)
-        times = [i * 0.002 for i in range(501)]          # 0..1 s at 500 Hz
-        engine._accumulate_impulse(times, {"lc0": [100.0] * 501, "lc1": [50.0] * 501})
-        assert engine._impulse == pytest.approx(150.0)
+    def test_constant_thrust_integrates_over_each_fire_and_resets(self, tmp_path):
+        """150 lbf for a ~0.6 s run, twice: the second total is not added to the first."""
+        engine = self._engine(tmp_path, last_action_s=0.6)
+        engine.update_calibration("lc0", slope=0.0, intercept=100.0)
+        engine.update_calibration("lc1", slope=0.0, intercept=50.0)
+        engine.start()
+        try:
+            _wait_until(lambda: engine.snapshot.streaming)
+            totals = []
+            for _ in range(2):
+                engine.fire()
+                _wait_until(lambda: len([e for e in engine.event_log if "Total impulse" in e])
+                            > len(totals))
+                totals.append(engine.snapshot.derived["total_impulse_lbf_s"])
+        finally:
+            engine.stop()
+        for total in totals:
+            assert 0.4 * 150 < total < 1.0 * 150, totals
 
     def test_batches_join_but_a_long_gap_is_not_bridged(self):
         engine = self._engine()
@@ -1593,15 +1065,6 @@ class TestTotalImpulse:
         )
         assert engine._impulse == 0.0
 
-    def test_fire_resets_and_the_end_of_the_run_logs_the_total(self, tmp_path):
-        engine = self._engine(tmp_path)
-        engine._impulse = 999.0
-        engine.fire()
-        engine._sequence_thread.join(timeout=5.0)
-        assert not engine._impulse_running
-        assert engine._compute_derived({})["total_impulse_lbf_s"] == 0.0
-        assert any("Total impulse: 0.0 lbf*s" in e for e in engine.event_log)
-
     def test_a_stale_timer_leaves_a_newer_run_alone(self):
         engine = self._engine()
         self._running(engine)
@@ -1611,41 +1074,30 @@ class TestTotalImpulse:
 
 
 class TestLoxBoilingAdvisory:
-    """Flag only: LOX tank (gauge + atmosphere) below saturation at tc0."""
+    """Flag only: LOX tank (gauge + atmosphere) below saturation at tc0. The math is in test_calculations."""
 
     BOIL = {"lox_boiling": {"tank_channel": "pt0", "temp_channel": "tc0",
                             "atmospheric_psi": 14.7}}
 
-    def _flag(self, latest, cfg=None):
-        engine = make_engine(derived=cfg if cfg is not None else self.BOIL)
-        return engine._compute_derived(latest)["lox_boiling_advisory"]
-
-    def test_tank_at_ambient_with_cold_lox_is_flagged(self):
-        # ~1 atm absolute, p_sat at -170 C is ~3.3 bar.
-        assert self._flag({"pt0": 0.0, "tc0": -170.0}) is True
-
-    def test_pressurised_tank_is_not_flagged(self):
-        assert self._flag({"pt0": psi_to_pa(100.0), "tc0": -170.0}) is False
-
-    def test_no_value_outside_the_fit_or_without_inputs(self):
-        assert self._flag({"pt0": 0.0, "tc0": 20.0}) is None       # room temp
-        assert self._flag({"pt0": 0.0}) is None                    # no tc0
-        assert self._flag({"pt0": 0.0, "tc0": -170.0}, cfg={}) is None
-
     def test_transitions_are_logged_once(self):
         engine = make_engine(derived=self.BOIL)
-        engine._cjc_celsius = 25.0
-        cold_tc = -0.006062          # Type T: E(-170 C) - E(25 C), in volts
-
-        def batch(pt0_volts):
-            return {"scan_times": [0.0], "pt0": [pt0_volts], "tc0": [cold_tc]}
-
-        engine._process_batch(batch(0.0))       # 0 psig: below saturation
-        engine._process_batch(batch(0.0))
-        engine._process_batch(batch(0.25))      # 100 psig: above
-        log = engine.event_log
-        assert sum("ADVISORY: LOX tank below saturation" in e for e in log) == 1
-        assert any("ADVISORY cleared" in e for e in log)
+        tank_volts = {"v": 0.0}                   # 0 psig: below saturation
+        _feed(engine, volts={"tc0": -0.006062}, cjc=25.0)   # Type T: E(-170 C) - E(25 C)
+        engine._device.stream_read = _override(engine._device.stream_read, "pt0",
+                                                lambda: tank_volts["v"])
+        engine.start()
+        try:
+            # The snapshot is published just after the event is logged, so wait on both.
+            _wait_until(lambda: any("ADVISORY: LOX tank below saturation" in e
+                                    for e in engine.event_log)
+                        and engine.snapshot.derived["lox_boiling_advisory"] is True)
+            time.sleep(0.3)
+            tank_volts["v"] = 0.25                 # 100 psig: above
+            _wait_until(lambda: any("ADVISORY cleared" in e for e in engine.event_log)
+                        and engine.snapshot.derived["lox_boiling_advisory"] is False)
+        finally:
+            engine.stop()
+        assert sum("ADVISORY: LOX tank below saturation" in e for e in engine.event_log) == 1
 
 _DERIVED_KEYS = {
     "lox_mass_flow_rate_kg_s", "fuel_mass_flow_rate_kg_s", "mixture_ratio",
@@ -1686,47 +1138,38 @@ class _StubLogger:
 class TestColdJunctionPoll:
     """A failed CJC/photogate read is logged and blanks the value, never a guessed CJC."""
 
-    @staticmethod
-    def _tc_spec(engine):
-        return next(s for s in engine._channels if s.type == "tc_differential")
+    def test_failed_cjc_read_is_logged_once_blanks_the_tc_and_recovers(self):
+        cjc = {"fail": True}
 
-    def test_no_tc_value_before_the_first_cjc_read(self):
-        engine = make_engine()
-        assert engine._scale_channel(self._tc_spec(engine), [0.0], engine._cjc_celsius) == [None]
+        def read():
+            if cjc["fail"]:
+                raise RuntimeError("LJM timeout")
+            return 21.0
 
-    def test_failed_cjc_read_is_logged_once_and_blanks_the_tc(self):
-        engine = make_engine()
-        engine._device.read_cjc_celsius = lambda: 21.0
-        engine._poll_out_of_band()
-        assert engine._cjc_celsius == 21.0
+        engine = _feed(make_engine(), cjc=read)
+        engine.start()
+        try:
+            _wait_until(lambda: engine.snapshot.channels.get("tc0") is not None)
+            time.sleep(1.2)                    # two failed polls
+            assert engine.snapshot.channels["tc0"].value is None
+            failures = [e for e in engine.event_log if "CJC read FAILED" in e]
+            assert len(failures) == 1 and "LJM timeout" in failures[0]
 
-        def boom():
-            raise RuntimeError("LJM timeout")
-        engine._device.read_cjc_celsius = boom
-        engine._poll_out_of_band()
-        engine._poll_out_of_band()
+            cjc["fail"] = False
+            _wait_until(lambda: engine.snapshot.channels["tc0"].value is not None)
+            assert any("CJC read recovered" in e for e in engine.event_log)
+        finally:
+            engine.stop()
 
-        assert engine._cjc_celsius is None
-        failures = [e for e in engine.event_log if "CJC read FAILED" in e]
-        assert len(failures) == 1 and "LJM timeout" in failures[0]
-        assert engine._scale_channel(self._tc_spec(engine), [0.0], engine._cjc_celsius) == [None]
-
-        engine._device.read_cjc_celsius = lambda: 21.0
-        engine._poll_out_of_band()
-        assert engine._cjc_celsius == 21.0
-        assert any("CJC read recovered" in e for e in engine.event_log)
-
-    def test_failed_photogate_read_is_logged_and_clears_levels(self):
-        engine = make_engine()
-        engine._dio_inputs = {"pos_lox_main": 1}
-
-        def boom():
-            raise RuntimeError("LJM timeout")
-        engine._device.read_dio_inputs = boom
-        engine._poll_out_of_band()
-
-        assert engine._dio_inputs == {}
-        assert any("DIO input read FAILED" in e for e in engine.event_log)
+    def test_failed_photogate_read_is_logged_and_blanks_the_level(self):
+        engine = _feed(make_engine(), dio=_raise)
+        engine.start()
+        try:
+            _wait_until(lambda: any("DIO input read FAILED" in e for e in engine.event_log))
+            time.sleep(0.2)
+            assert engine.snapshot.channels["pos_lox_main"].value is None
+        finally:
+            engine.stop()
 
 
 class TestMainPosition:
@@ -1734,10 +1177,16 @@ class TestMainPosition:
 
     @staticmethod
     def _position(level, state, moving):
-        engine = make_engine()
-        engine._dio_inputs = {"pos_lox_main": level}
-        spec = next(s for s in engine._actuators if s.id == "lox_main")
-        return engine._feedback_position(spec, ActuatorReading(state=state, moving=moving))
+        dio = {} if level is None else {"pos_lox_main": level}
+        engine = _feed(make_engine(), dio=lambda: dict(dio),
+                       actuators={"lox_main": ActuatorReading(state=state, moving=moving)})
+        engine.start()
+        try:
+            time.sleep(0.7)                    # past an out-of-band poll
+            return engine.snapshot.actuators["lox_main"].position
+        finally:
+            del engine._device.actuator_states   # a faked moving main would stall stop()
+            engine.stop()
 
     @pytest.mark.parametrize("level, state, moving, expected", [
         (1, 0, False, "closed"),
@@ -1751,40 +1200,22 @@ class TestMainPosition:
     def test_position(self, level, state, moving, expected):
         assert self._position(level, state, moving) == expected
 
-    def test_idle_disagreement_warns_once_per_episode(self):
-        engine = make_engine()
-        warnings = lambda: [e for e in engine.event_log if "photogate reads" in e]
-
-        engine._dio_inputs = {"pos_lox_main": 0}     # commanded closed, beam clear
-        engine._check_positions()
-        engine._check_positions()
-        assert len(warnings()) == 1
-        assert "lox_main commanded CLOSED but its photogate reads clear" in warnings()[0]
-
-        engine._dio_inputs = {"pos_lox_main": 1}     # agrees again
-        engine._check_positions()
-        engine._dio_inputs = {"pos_lox_main": 0}
-        engine._check_positions()
-        assert len(warnings()) == 1                  # one poll could be lag
-        engine._check_positions()
-        assert len(warnings()) == 2
-
     def test_vent_sense_reports_power_and_warns_when_unpowered(self):
-        engine = make_engine()
-        spec = next(s for s in engine._actuators if s.id == "fuel_vent")
+        sense = {"fuel_vent_sense": 1}         # vent commanded off, sense powered
+        engine = _feed(make_engine(), dio=lambda: dict(sense))
         warnings = lambda: [e for e in engine.event_log if "sense reads" in e]
+        engine.start()
+        try:
+            _wait_until(lambda: warnings(), timeout=3.0)
+            assert engine.snapshot.actuators["fuel_vent"].position == "powered"
+            assert "fuel_vent commanded OFF but its sense reads powered" in warnings()[0]
 
-        engine._dio_inputs = {"fuel_vent_sense": 1}
-        assert engine._feedback_position(spec, ActuatorReading(state=1)) == "powered"
-        engine._check_positions()                    # commanded off, sense powered
-        engine._check_positions()
-        assert warnings() and "fuel_vent commanded OFF but its sense reads powered" in warnings()[0]
-
-        engine._dio_inputs = {"fuel_vent_sense": 0}
-        assert engine._feedback_position(spec, ActuatorReading(state=0)) == "off"
-        engine._check_positions()
-        engine._check_positions()
-        assert len(warnings()) == 1                  # off and off agree
+            sense["fuel_vent_sense"] = 0
+            _wait_until(lambda: engine.snapshot.actuators["fuel_vent"].position == "off")
+            time.sleep(1.2)                    # off and off agree: no new warning
+            assert len(warnings()) == 1
+        finally:
+            engine.stop()
 
 
 class TestShutdown:
@@ -1902,28 +1333,3 @@ class TestShutdown:
         assert all(e[0] != "write" for e in events[close:])
 
 
-class TestNudgeMain:
-    """Nudge re-zeroes a main on its photogate without changing open/closed."""
-
-    def setup_method(self):
-        self.engine = make_engine()
-
-    def test_nudge_moves_without_changing_state(self):
-        self.engine.nudge_main("lox_main", "open", 10)
-        reading = self.engine._device.actuator_states()["lox_main"]
-        assert reading.state == 0 and reading.moving is True
-        assert any("Nudge: lox_main 10 steps toward open" in e for e in self.engine.event_log)
-
-    @pytest.mark.parametrize("direction, steps", [("left", 5), ("open", 0), ("close", 51)])
-    def test_nudge_rejects_bad_input(self, direction, steps):
-        with pytest.raises(ValueError):
-            self.engine.nudge_main("lox_main", direction, steps)
-
-    def test_nudge_refuses_a_solenoid(self):
-        with pytest.raises(RuntimeError, match="not a wired main"):
-            self.engine.nudge_main("lox_purge", "open", 5)
-
-    def test_nudge_refuses_a_moving_main(self):
-        self.engine.write_actuator("lox_main", 1)
-        with pytest.raises(RuntimeError, match="still moving"):
-            self.engine.nudge_main("lox_main", "close", 5)

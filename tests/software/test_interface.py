@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from daq.hardware import interface
-from daq.hardware.interface import LabJackT7, _dio_number
+from daq.hardware.interface import LabJackT7
 from daq.manifest import (
     ActuatorSpec, ChannelSpec, BINARY_DIO, PHOTOGATE, PT_DIRECT, RB12_INPUT, PULSE_STEPPER,
     TC_DIFFERENTIAL,
@@ -31,26 +31,6 @@ def writes(monkeypatch):
     return calls
 
 
-def _fake_t7(monkeypatch, registers):
-    """Back eReadName/eWriteName with a dict; returns the list of writes."""
-    written = []
-    def write(handle, name, value):
-        written.append(name)
-        registers[name] = value
-    monkeypatch.setattr(interface.ljm, "eWriteName", write)
-    monkeypatch.setattr(
-        interface.ljm, "eReadName", lambda handle, name: registers.get(name, 0)
-    )
-    return written
-
-
-def _mask(*names):
-    bits = 0
-    for name in names:
-        bits |= 1 << _dio_number(name)
-    return bits
-
-
 def _stepper(**extra):
     return ActuatorSpec(
         id="lox_main", type=PULSE_STEPPER,
@@ -61,36 +41,17 @@ def _stepper(**extra):
 
 class TestWatchdogMask:
 
-    def test_shipped_manifest_covers_the_relay_and_igniter_lines(self, monkeypatch):
-        device = LabJackT7(
-            load_channels(REPO_CHANNELS), load_actuators(REPO_ACTUATORS)
-        )
-        expected = _mask("EIO1", "EIO2", "EIO3", "EIO4", "EIO7", "CIO1",
-                         "MIO0", "MIO1")
-        assert device._actuator_mask == expected
-
-        device._handle = 1
-        registers = {"WATCHDOG_RESET_ENABLE_DEFAULT": 1}   # left on in flash
-        _fake_t7(monkeypatch, registers)
-        device._arm_watchdog()
-        assert registers["WATCHDOG_DIO_DIRECTION_DEFAULT"] == expected
-        # ignition_fire (MIO1) is active-high: the watchdog drives it low.
-        assert registers["WATCHDOG_DIO_STATE_DEFAULT"] == expected & ~_mask("MIO1")
-        assert registers["WATCHDOG_DIO_INHIBIT_DEFAULT"] == (~expected) & 0xFFFFFFFF
-        assert registers["WATCHDOG_RESET_ENABLE_DEFAULT"] == 0
-        assert registers["WATCHDOG_ENABLE_DEFAULT"] == 1
-
-    def test_rearming_an_unchanged_config_writes_nothing(self, monkeypatch):
+    def test_rearming_an_unchanged_config_writes_nothing(self, fake_ljm):
+        """The *_DEFAULT registers live in flash: a second connect rewrites none."""
         device = LabJackT7([], load_actuators(REPO_ACTUATORS))
-        device._handle = 1
-        registers = {}
-        written = _fake_t7(monkeypatch, registers)
-        device._arm_watchdog()
-        written.clear()
+        device.open()
+        device.close()
+        fake_ljm.events.clear()
 
-        device._arm_watchdog()
+        device.open()
 
-        assert written == [], f"flash written again: {written}"
+        flash = [n for n, _ in fake_ljm.writes() if n.startswith("WATCHDOG_")]
+        assert flash == [], f"flash written again: {flash}"
 
 
 class TestOptionalStepperEnable:
@@ -98,39 +59,26 @@ class TestOptionalStepperEnable:
     def test_stepper_without_ena_is_wired(self):
         assert _stepper().is_wired
 
-    def test_no_ena_line_is_ever_written_when_ena_is_unset(self, writes):
+    def test_no_ena_line_is_ever_written_when_ena_is_unset(self, fake_ljm):
         device = LabJackT7([], [_stepper()])
-        device._handle = 1
-        device._configure_steppers()
-        device._start_pulse_burst(device._actuator_specs["lox_main"], 1)
-        device._safe_all_hardware()
+        device.open()
+        device.write_actuator("lox_main", 1)
+        device.all_safe()
 
-        bare_lines = {name for name, _ in writes if "_" not in name}
+        bare_lines = {name for name, _ in fake_ljm.writes() if "_" not in name}
         assert bare_lines == {"FIO2"}, "only the DIR line is a plain DIO write"
 
-    def test_ena_line_is_still_driven_when_set(self, writes):
+    def test_ena_line_is_still_driven_when_set(self, fake_ljm):
         device = LabJackT7([], [_stepper(ena_dio="FIO4")])
-        device._handle = 1
-        device._configure_steppers()
-        device._start_pulse_burst(device._actuator_specs["lox_main"], 1)
-        device._safe_all_hardware()
+        device.open()                          # configure, then safe: disabled twice
+        device.write_actuator("lox_main", 1)   # enabled for the burst
+        device.all_safe()                      # disabled again
 
-        assert [v for name, v in writes if name == "FIO4"] == [1, 0, 1]
+        assert [v for name, v in fake_ljm.writes() if name == "FIO4"] == [1, 1, 0, 1]
 
 
 class TestDioEfRegisterNames:
     """LJM rejects FIO3_EF_*; the feature registers are DIO3_EF_*."""
-
-    def test_stepper_uses_the_dio_number(self, writes):
-        device = LabJackT7([], [_stepper()])
-        device._handle = 1
-        device._configure_steppers()
-        device._start_pulse_burst(device._actuator_specs["lox_main"], 1)
-        device._safe_all_hardware()
-
-        ef = [name for name, _ in writes
-              if "_EF_" in name and not name.startswith("DIO_EF_CLOCK")]
-        assert ef and all(name.startswith("DIO3_EF_") for name in ef)
 
     def test_photogates_read_their_bit_of_dio_state(self, monkeypatch, writes):
         reads = []
@@ -258,37 +206,25 @@ class TestStreamClock:
 class TestSafingCache:
     """Reported states drop to 0 only when the safing writes reached the T7."""
 
-    def _device(self):
+    @staticmethod
+    def _device_with_vent_on():
         device = LabJackT7([], load_actuators(REPO_ACTUATORS))
-        device._handle = 1
-        device._actuators["fuel_vent"] = 1
+        device.open()
+        device.write_actuator("fuel_vent", 1)
         return device
 
-    def test_successful_safing_clears_the_cache(self, writes):
-        device = self._device()
-        device._safe_all_hardware()
+    def test_successful_safing_clears_the_cache(self, fake_ljm):
+        device = self._device_with_vent_on()
+        device.all_safe()
         assert device.read_actuator("fuel_vent") == 0
 
-    def test_active_high_igniter_fires_high_and_safes_low(self, monkeypatch):
-        registers = {}
-        _fake_t7(monkeypatch, registers)
-        device = LabJackT7([], load_actuators(REPO_ACTUATORS))
-        device._handle = 1
-        device.write_actuator("ignition_fire", 1)
-        assert registers["MIO1"] == 1
-        device.write_actuator("ignition_fire", 0)
-        assert registers["MIO1"] == 0
-        device.write_actuator("ignition_fire", 1)
-        device._safe_all_hardware()
-        assert registers["MIO1"] == 0
-        assert registers["EIO7"] == 1   # active-low valves still safe high
+    def test_failed_safing_keeps_the_cache(self, fake_ljm, monkeypatch):
+        device = self._device_with_vent_on()
 
-    def test_failed_safing_keeps_the_cache(self, monkeypatch):
         def fail(handle, name, value):
             raise interface.ljm.LJMError(errorCode=1, errorString="comms lost")
         monkeypatch.setattr(interface.ljm, "eWriteName", fail)
-        device = self._device()
-        device._safe_all_hardware()
+        device.all_safe()
         assert device.read_actuator("fuel_vent") == 1
 
 
@@ -499,24 +435,6 @@ class TestLifecycle:
         self._device().open()
         assert fake_ljm.opened_with == ("T7", "ETHERNET", "192.168.1.207")
 
-    def test_open_safes_every_valve_before_arming_the_watchdog(self, fake_ljm):
-        device = self._device()
-        device.open()
-
-        assert device.is_connected
-        assert device.serial_number == str(_FakeLJM.SERIAL)
-        valves = [s.dio for s in load_actuators(REPO_ACTUATORS)
-                  if s.type == BINARY_DIO and s.dio is not None]
-        assert valves and all(
-            fake_ljm.registers[s.dio] == (0 if s.active_high else 1)
-            for s in load_actuators(REPO_ACTUATORS)
-            if s.type == BINARY_DIO and s.dio is not None)
-
-        writes = [name for name, _ in fake_ljm.writes()]
-        last_safe = max(i for i, name in enumerate(writes) if name in valves)
-        assert last_safe < writes.index("WATCHDOG_ENABLE_DEFAULT")
-        assert fake_ljm.registers["WATCHDOG_ENABLE_DEFAULT"] == 1
-
     def test_close_stops_the_stream_and_safes_before_closing(self, fake_ljm):
         device = self._device()
         device.open()
@@ -553,15 +471,6 @@ class TestStepperMoves:
         device._handle = 1
         device._configure_steppers()
         return device
-
-    def test_repeating_the_current_state_sends_no_pulses(self, writes):
-        device = self._device()
-        device.write_actuator("lox_main", 1)
-        writes.clear()
-        device.write_actuator("lox_main", 1)
-        device.write_actuator("lox_main", 0)
-        bursts = [v for name, v in writes if name == "DIO3_EF_CONFIG_C"]
-        assert bursts == [400], "only the close is a new stroke"
 
     def test_nudge_sends_its_steps_without_changing_state(self, writes):
         device = self._device()

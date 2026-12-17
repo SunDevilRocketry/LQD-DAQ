@@ -194,28 +194,6 @@ class TestEnvelope:
 
 class TestStreamEndpoint:
 
-    def test_first_frame_is_the_manifest(self, sse_client):
-        client, _ = sse_client
-        with client.stream("GET", "/stream") as response:
-            assert response.status_code == 200
-            assert response.headers["content-type"].startswith("text/event-stream")
-            first = read_frames(response, 1)[0]
-        assert first["messageType"] == "manifest"
-
-    def test_state_follows_manifest_without_waiting_for_a_batch(self, sse_client):
-        client, _ = sse_client
-        with client.stream("GET", "/stream") as response:
-            frames = read_frames(response, 2)
-        assert [f["messageType"] for f in frames] == ["manifest", "system-state"]
-
-    def test_state_frames_keep_arriving(self, sse_client):
-        """Batches are pushed as they're processed, ~10 Hz."""
-        client, _ = sse_client
-        with client.stream("GET", "/stream") as response:
-            frames = read_frames(response, 6)
-        states = [f for f in frames if f["messageType"] == "system-state"]
-        assert len(states) >= 4
-
     def test_streamed_sensors_carry_live_readings(self, sse_client):
         client, _ = sse_client
         with client.stream("GET", "/stream") as response:
@@ -257,57 +235,6 @@ class TestStreamEndpoint:
 
 # -- Error-path push ------------------------------------------
 
-class TestErrorPathBroadcast:
-    """A comms failure skips _process_batch, so the error path must push a frame."""
-
-    def test_outage_pushes_a_not_streaming_frame(self, sse_client):
-        client, engine = sse_client
-
-        with client.stream("GET", "/stream") as response:
-            messages = iter_messages(response)
-            next(messages)      # manifest
-            next(messages)      # first state
-
-            def always_fail():
-                raise RuntimeError("simulated comms loss")
-
-            engine._device.stream_read = always_fail
-
-            saw_outage = False
-            for _ in range(20):
-                frame = next(messages)
-                if (frame["messageType"] == "system-state"
-                        and frame["payload"]["streaming"] is False):
-                    saw_outage = True
-                    break
-
-        assert saw_outage, "no frame was pushed when the stream started failing"
-
-    def test_outage_frame_keeps_last_known_readings(self, sse_client):
-        """Values stay (last known state); streaming/is_stale mark them not live."""
-        client, engine = sse_client
-
-        with client.stream("GET", "/stream") as response:
-            messages = iter_messages(response)
-            next(messages)      # manifest
-            next(messages)      # first state
-
-            def always_fail():
-                raise RuntimeError("simulated comms loss")
-
-            engine._device.stream_read = always_fail
-
-            outage = None
-            for _ in range(20):
-                frame = next(messages)
-                if frame["payload"].get("streaming") is False:
-                    outage = frame
-                    break
-
-        assert outage is not None
-        assert outage["payload"]["sensors"]["pt0"]["readout"] is not None
-
-
 # -- Broadcaster fan-out --------------------------------------
 
 class TestBroadcaster:
@@ -323,9 +250,10 @@ class TestBroadcaster:
 
         async def scenario():
             queue = broadcaster.register()
-            broadcaster._deliver({"n": 1})
-            broadcaster._deliver({"n": 2})
-            broadcaster._deliver({"n": 3})
+            broadcaster.publish({"n": 1})
+            broadcaster.publish({"n": 2})
+            broadcaster.publish({"n": 3})
+            await asyncio.sleep(0)
             results["depth"] = queue.qsize()
             results["value"] = await queue.get()
 
@@ -341,7 +269,8 @@ class TestBroadcaster:
         async def scenario():
             a = broadcaster.register()
             b = broadcaster.register()
-            broadcaster._deliver({"n": 1})
+            broadcaster.publish({"n": 1})
+            await asyncio.sleep(0)
             results["a"] = await a.get()
             results["b"] = await b.get()
 
@@ -359,7 +288,8 @@ class TestBroadcaster:
             stalled = broadcaster.register()   # never read from
             healthy = broadcaster.register()
             for n in range(5):
-                broadcaster._deliver({"n": n})
+                broadcaster.publish({"n": n})
+            await asyncio.sleep(0)
             results["healthy"] = await healthy.get()
             results["stalled_depth"] = stalled.qsize()
 
@@ -375,7 +305,8 @@ class TestBroadcaster:
         async def scenario():
             queue = broadcaster.register()
             broadcaster.unregister(queue)
-            broadcaster._deliver({"n": 1})
+            broadcaster.publish({"n": 1})
+            await asyncio.sleep(0)
             results["depth"] = queue.qsize()
 
         asyncio.run(scenario())
