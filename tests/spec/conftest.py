@@ -1,6 +1,4 @@
 """
-tests/spec/conftest.py
-
 Spec tests: written from the requirements, black-box through the HTTP API and
 the T7 pins. `cart` is the shipped cart (actuators.yaml, channels.yaml,
 config.yaml, sequences/) on the real T7 driver over a fake LJM. `make_cart`

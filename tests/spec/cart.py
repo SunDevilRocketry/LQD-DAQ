@@ -1,9 +1,7 @@
 """
-tests/spec/cart.py
-
 The hot-fire cart as a spec test sees it: the real T7 driver over a fake LJM,
 plus what each pin level means physically. The pin table is written by hand
-from the hot-fire wiring (schematic 2026-10-16, decision A7), never read from
+from the hot-fire wiring (schematic 2026-10-16), never read from
 actuators.yaml, so a wrong manifest or sequence shows up as a wrong valve.
 """
 
@@ -19,7 +17,7 @@ from daq.hardware import interface
 
 
 # RB12 output modules switch on when their line is driven low.
-# (pin, position with the relay off; NO positions confirmed by the user 2026-12-15)
+# (pin, position with the relay off)
 RELAY_VALVES = {
     "fuel_purge":   ("EIO1", "open"),
     "lox_purge":    ("EIO2", "open"),
@@ -29,7 +27,7 @@ RELAY_VALVES = {
     "tank_depress": ("CIO1", "open"),
 }
 
-# Single low-side FET (A4): high fires.
+# Single low-side FET: high fires.
 IGNITER_FIRE_PIN = "MIO1"
 
 # (STEP line, DIR line, steps closed -> open). DIR high = toward open, as fired 2026-12-03.
@@ -44,7 +42,7 @@ PHOTOGATES = {"lox_main": "FIO6", "fuel_main": "FIO7"}
 # RB12 input module on the fuel vent's power: line low while the vent is powered.
 VENT_SENSE_PIN = "CIO2"
 
-# Safe state (user, 2026-12-15): the /deenergize state, every relay and igniter line off.
+# Safe state = the /deenergize state: every relay and igniter line off.
 SAFE_VALVES = {name: normal for name, (_, normal) in RELAY_VALVES.items()}
 
 _BANK = {"FIO": 0, "EIO": 8, "CIO": 16, "MIO": 20}
