@@ -3,10 +3,11 @@ name: CI
 # Mock-hardware tests (tests/software/, tests/spec/ + test_calculations.py) on every push
 # and pull request. tests/hardware_live/ needs a T7 and is excluded.
 #
-# Three kinds of job run in parallel:
+# Four kinds of job run in parallel:
 #   lint    - errors only, once
 #   test    - the suite once per supported Python (3.11 to latest)
 #   flakes  - the threaded suites three more times, on one Python
+#   ljm-names - the spec suite with the real LJM installed, on one Python
 
 on:
   push:
@@ -57,6 +58,28 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: pip install -e .[test]
       - run: python -m pytest tests/software tests/spec tests/test_calculations.py -q --durations=10
+
+  ljm-names:
+    # The spec suite again with the real LJM (1.23.4, same as the DAQ laptop) so every register name is checked.
+    name: spec + LJM register names
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.LATEST_PYTHON }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+      - name: Install LJM
+        run: |
+          curl -fsSL -o ljm.zip https://files.labjack.com/installers/LJM/Linux/x64/release/LabJack-LJM_2025-05-07.zip
+          unzip -q ljm.zip -d ljm
+          sudo sh "$(find ljm -name labjack_ljm_installer.run)" -- --without-kipling --no-restart-device-rules
+      - run: pip install -e .[test]
+      # Fails the job if LJM didn't install, instead of the harness silently skipping the name check.
+      - run: python -c "from labjack import ljm; ljm.nameToAddress('AIN0')"
+      - run: python -m pytest tests/spec -q
 
   flakes:
     # Timing flakes come from a loaded runner, not the Python version, so one
