@@ -319,6 +319,10 @@ class TestAPI:
 
     def test_sequence_stop_resets_timer_when_idle(self, api_client):
         _ensure_idle(api_client)
+        _start(api_client, "/fire")
+        paused = api_client.post("/sequence/stop")
+        assert paused.status_code == 200
+        assert paused.json()["state"] == "paused"
         seek = api_client.post("/sequence/time", json={"seconds": 5.0})
         assert seek.status_code == 200
         assert seek.json()["sequence_time_ms"] == 5000
@@ -327,6 +331,7 @@ class TestAPI:
 
         assert stopped.status_code == 200
         assert stopped.json()["sequence_time_ms"] == 0
+        assert stopped.json()["state"] == "idle"
 
     def test_sequence_time_forward_while_running_replays_and_keeps_ticking(self, api_client):
         _ensure_idle(api_client)

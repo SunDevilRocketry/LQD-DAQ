@@ -949,13 +949,18 @@ class TestFireSequencing:
         finally:
             engine._halt_sequence()
 
-    def test_stop_resets_timer_when_no_sequence_is_running(self, tmp_path):
+    @pytest.mark.parametrize("previous_state", [FIRE_IDLE, FIRE_PAUSED, FIRE_COMPLETED, FIRE_ABORTED])
+    def test_stop_resets_timer_when_no_sequence_is_running(self, tmp_path, previous_state):
         engine = self._engine(tmp_path)
         engine.set_sequence_time(5.0)
+        engine._fire_state = previous_state
+        engine._fire_invalidated = previous_state == FIRE_ABORTED
 
         status = engine.stop_sequence()
 
         assert status["sequence_time_ms"] == 0
+        assert status["state"] == FIRE_IDLE
+        assert engine._fire_invalidated == (previous_state == FIRE_ABORTED)
         assert engine._fire_t0 is None
         assert engine._fire_position_s == 0.0
         assert engine._fire_next_idx == 0

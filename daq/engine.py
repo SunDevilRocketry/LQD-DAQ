@@ -874,7 +874,7 @@ class Engine:
         """
         Pause fire in place. Both igniter lines are de-energised; every other
         output and the recording are left as they are. If no sequence is
-        active, reset the fire timer to T=0.
+        active, reset the fire timer to T=0 and the state to idle.
 
         Raises:
             RuntimeError: a non-fire sequence is running, or fire's actions
@@ -885,6 +885,7 @@ class Engine:
                 self._fire_t0 = None
                 self._fire_position_s = 0.0
                 self._fire_next_idx = 0
+                self._fire_state = FIRE_IDLE
                 reset_timer = True
             elif self._sequence_name != "fire":
                 raise RuntimeError("No fire sequence is active")
