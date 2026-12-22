@@ -1,0 +1,14 @@
+# sequences/ign_test.yaml: igniter-only test, [t_s, actuator_id, state] from
+# T=0 at /fire; 1 = energise. No valves move.
+name: "Igniter Test"
+post_record_seconds: 5.0
+steps:
+  - name: ignition_on
+    actions:
+      # Arm 0.1 s early so the igniter's RC on-delay has passed at the sheet's IGN ON.
+      - [3.90, "ignition_arm",  1]
+      - [4.00, "ignition_fire", 1]
+  - name: ignition_off
+    actions:
+      - [9.00, "ignition_fire", 0]
+      - [9.00, "ignition_arm",  0]
