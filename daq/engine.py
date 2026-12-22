@@ -759,8 +759,8 @@ class Engine:
         path = os.path.join(self._sequence_dir, f"{stem}.yaml")
         with self._lock:
             thread = self._sequence_thread
-            if self._sequence_active or (thread and thread.is_alive()):
-                raise RuntimeError("Cannot change sequence while one is running")
+            if self._sequence_active or (thread and thread.is_alive()) or self._fire_state == FIRE_PAUSED:
+                raise RuntimeError("Cannot change sequence while one is running or paused")
             if not os.path.isfile(path):
                 raise FileNotFoundError(f"Sequence file not found: {stem}.yaml")
             loaded = self._validate_sequence(
