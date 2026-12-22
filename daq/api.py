@@ -222,7 +222,7 @@ def get_status():
 async def get_stream():
     """
     SSE: manifest + one state frame on connect, then a frame per batch
-    (~20 Hz on the T7, 10 Hz mock), sequence-change notices, and keep-alives.
+    (~20 Hz, T7 and mock), sequence-change notices, and keep-alives.
     """
     eng = _require_engine()
 
