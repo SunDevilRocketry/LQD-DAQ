@@ -718,7 +718,8 @@ class Engine:
                 self._validate_sequence(
                     filename[:-5], path, self._load_fire_sequence
                 )
-            except SequenceRefused:
+            except SequenceRefused as exc:
+                print(f"[ENGINE] {filename} hidden from /sequence/list: {exc}")
                 continue
             try:
                 with open(path) as sequence_file:
